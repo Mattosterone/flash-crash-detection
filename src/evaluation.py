@@ -743,10 +743,12 @@ def _plot_leakage_inflation(
     purged_results: dict[str, dict],
     standard_cv_results: dict[str, dict],
 ) -> str:
-    """Figure 6: leakage inflation — standard KFold vs purged-embargo CV.
+    """Figure 6: leakage inflation — horizontal lollipop chart.
 
-    Shows side-by-side bars for PR-AUC and ROC-AUC with annotated inflation.
-    Saves to FIGURES_DIR.
+    Each subplot shows one metric (PR-AUC, ROC-AUC, F1, MCC) arranged
+    vertically. Each row is a model. The x-axis is the difference
+    (Standard KFold − Purged-Embargo CV); a vertical line at x=0 is drawn.
+    A horizontal stem connects x=0 to the dot for each model.
 
     Returns
     -------
@@ -759,42 +761,54 @@ def _plot_leakage_inflation(
     metric_labels   = ["PR-AUC", "ROC-AUC", "F1", "MCC"]
     model_keys      = sorted(set(list(purged_results) + list(standard_cv_results)))
 
-    n_models  = len(model_keys)
-    n_metrics = len(display_metrics)
-    fig, axes = plt.subplots(1, n_metrics, figsize=(4 * n_metrics, 5), sharey=False)
+    # Build per-metric difference arrays
+    names: list[str] = []
+    diffs_per_metric: dict[str, list[float]] = {m: [] for m in display_metrics}
 
-    for col, (metric, mlabel) in enumerate(zip(display_metrics, metric_labels)):
-        ax = axes[col]
-        purged_vals = []
-        std_vals    = []
-        names       = []
+    for mk in model_keys:
+        if mk in purged_results and mk in standard_cv_results:
+            names.append(config.MODEL_DISPLAY_NAMES.get(mk, mk))
+            for metric in display_metrics:
+                pv = purged_results[mk]["mean_metrics"].get(metric, 0.0)
+                sv = standard_cv_results[mk]["mean_metrics"].get(metric, 0.0)
+                diffs_per_metric[metric].append(sv - pv)
 
-        for mk in model_keys:
-            if mk in purged_results and mk in standard_cv_results:
-                purged_vals.append(purged_results[mk]["mean_metrics"].get(metric, 0.0))
-                std_vals.append(standard_cv_results[mk]["mean_metrics"].get(metric, 0.0))
-                names.append(config.MODEL_DISPLAY_NAMES.get(mk, mk))
+    n_rows = len(display_metrics)
+    fig, axes = plt.subplots(n_rows, 1, figsize=(7, 2.5 * n_rows), sharex=False)
 
-        x = np.arange(len(names))
-        w = 0.35
-        bars_p = ax.bar(x - w / 2, purged_vals, w, label="Purged-Embargo CV",
-                        color="#0072B2", edgecolor="white")
-        bars_s = ax.bar(x + w / 2, std_vals,    w, label="Standard KFold",
-                        color="#E69F00", edgecolor="white")
+    y_pos = np.arange(len(names))
 
-        # Annotate inflation (std − purged)
-        for xp, pv, sv in zip(x, purged_vals, std_vals):
-            infl = sv - pv
-            sign = "+" if infl >= 0 else ""
-            ax.text(xp + w / 2, sv + 0.005, f"{sign}{infl:.3f}",
-                    ha="center", va="bottom", fontsize=7, color="darkred")
+    for row, (metric, mlabel) in enumerate(zip(display_metrics, metric_labels)):
+        ax = axes[row]
+        diffs = diffs_per_metric[metric]
 
-        ax.set_xticks(x)
-        ax.set_xticklabels(names, rotation=20, ha="right")
-        ax.set_title(mlabel)
-        ax.set_ylim(0, max(max(purged_vals + [0]), max(std_vals + [0])) * 1.3)
-        if col == 0:
-            ax.legend(loc="upper right", fontsize=8)
+        # Compute a consistent x-offset for all annotations in this panel
+        span = max((abs(d) for d in diffs), default=0.01) or 0.01
+        annot_offset = span * 0.12   # always place text to the right of the dot
+
+        # Lollipop stems (horizontal lines from 0 to the dot)
+        for yi, diff in zip(y_pos, diffs):
+            color = "#D55E00" if diff > 0 else "#0072B2"
+            ax.hlines(yi, 0, diff, colors=color, linewidths=1.5, alpha=0.7)
+            ax.plot(diff, yi, "o", color=color, markersize=7, zorder=3)
+            sign = "+" if diff >= 0 else ""
+            # Always annotate to the right of the dot so text never
+            # collides with the y-axis model-name labels on the left
+            ax.text(diff + annot_offset, yi, f"{sign}{diff:.3f}",
+                    va="center", ha="left", fontsize=8)
+
+        ax.axvline(0, color="black", linewidth=0.8, linestyle="--", alpha=0.6)
+        ax.set_yticks(y_pos)
+        ax.set_yticklabels(names, fontsize=config.FIGURE_TICK_SIZE)
+        ax.set_xlabel("Standard KFold − Purged-Embargo CV",
+                      fontsize=config.FIGURE_LABEL_SIZE)
+        ax.set_title(mlabel, fontsize=config.FIGURE_LABEL_SIZE, fontweight="bold")
+        ax.tick_params(axis="x", labelsize=config.FIGURE_TICK_SIZE)
+        ax.spines["top"].set_visible(False)
+        ax.spines["right"].set_visible(False)
+        # Expand x-limits: left side needs room for the leftmost dot only;
+        # right side needs extra room for annotation text next to each dot
+        ax.set_xlim(-span * 1.6, span * 2.4)
 
     fig.suptitle(
         "Figure 6: Leakage Inflation — Standard KFold vs Purged-Embargo CV",
@@ -806,6 +820,146 @@ def _plot_leakage_inflation(
     fig.savefig(out, dpi=config.FIGURE_DPI, bbox_inches="tight")
     plt.close(fig)
     logger.info("Figure 6 saved -> %s", out)
+    return str(out)
+
+
+def _plot_model_ranking(
+    results: dict[str, dict],
+    fig_path: Optional[str] = None,
+) -> str:
+    """Figure 3: model ranking — dot plot with horizontal error bars.
+
+    Three-panel layout:
+      - Left:   ROC-AUC and PR-AUC   (Ranking metrics)
+      - Middle: Precision, Recall, F1 (Threshold metrics)
+      - Right:  MCC and Brier Score   (Other metrics)
+
+    Each model is a row on the y-axis. Dots show the fold mean, horizontal
+    error bars show ±1 std. Mean values are annotated next to each dot.
+
+    Parameters
+    ----------
+    results : dict[str, dict]
+        model_key -> result dict with ``mean_metrics`` and ``std_metrics``.
+    fig_path : str, optional
+        Override output path. Defaults to FIGURES_DIR/figure3_model_ranking.
+
+    Returns
+    -------
+    str
+        Absolute path of the saved figure file.
+    """
+    _apply_plot_style()
+
+    panel_groups: list[tuple[str, list[tuple[str, str]]]] = [
+        ("Ranking Metrics",    [("roc_auc", "ROC-AUC"), ("pr_auc", "PR-AUC")]),
+        ("Threshold Metrics",  [("precision", "Precision"), ("recall", "Recall"),
+                                ("f1", "F1")]),
+        ("Other Metrics",      [("mcc", "MCC"), ("brier_score", "Brier Score")]),
+    ]
+
+    model_keys   = list(results.keys())
+    model_names  = [config.MODEL_DISPLAY_NAMES.get(mk, mk) for mk in model_keys]
+    model_colors = [config.MODEL_COLORS.get(mk, "#888888") for mk in model_keys]
+    n_models     = len(model_keys)
+    y_pos        = np.arange(n_models)
+
+    # Use distinct markers per model so the figure is readable in greyscale too
+    markers = ["o", "s", "D", "^", "v", "P"]
+
+    fig, axes = plt.subplots(
+        1, 3,
+        figsize=(14, max(3.5, 0.6 * n_models + 1.5)),
+        sharey=True,
+    )
+
+    for col, (panel_title, metric_pairs) in enumerate(panel_groups):
+        ax = axes[col]
+
+        # Draw one series per metric within this panel (offset rows slightly)
+        n_met = len(metric_pairs)
+        offsets = np.linspace(-0.15 * (n_met - 1) / 2,
+                               0.15 * (n_met - 1) / 2, n_met)
+
+        for met_i, ((metric, mlabel), y_off) in enumerate(
+            zip(metric_pairs, offsets)
+        ):
+            for m_i, (mk, color) in enumerate(zip(model_keys, model_colors)):
+                mean_val = results[mk]["mean_metrics"].get(metric, 0.0)
+                std_val  = results[mk]["std_metrics"].get(metric, 0.0)
+                marker   = markers[m_i % len(markers)]
+                yi       = y_pos[m_i] + y_off
+
+                ax.errorbar(
+                    mean_val, yi,
+                    xerr=std_val,
+                    fmt=marker,
+                    color=color,
+                    markersize=6,
+                    capsize=3,
+                    capthick=1.0,
+                    linewidth=1.2,
+                    label=mlabel if m_i == 0 else None,
+                    alpha=0.85,
+                )
+                # Annotate mean value
+                ax.text(
+                    mean_val + std_val + 0.005, yi,
+                    f"{mean_val:.3f}",
+                    va="center", ha="left",
+                    fontsize=7, color=color,
+                )
+
+        ax.set_yticks(y_pos)
+        if col == 0:
+            ax.set_yticklabels(model_names, fontsize=config.FIGURE_TICK_SIZE)
+        ax.set_xlabel("Score", fontsize=config.FIGURE_LABEL_SIZE)
+        ax.set_title(panel_title, fontsize=config.FIGURE_LABEL_SIZE,
+                     fontweight="bold")
+        ax.tick_params(axis="x", labelsize=config.FIGURE_TICK_SIZE)
+        ax.spines["top"].set_visible(False)
+        ax.spines["right"].set_visible(False)
+        ax.invert_yaxis()
+
+        # Per-panel metric legend (top-right)
+        metric_handles = [
+            plt.Line2D([0], [0], marker="o", color="grey", linestyle="none",
+                       label=ml, markersize=5)
+            for _, ml in metric_pairs
+        ]
+        ax.legend(handles=metric_handles, loc="lower right",
+                  fontsize=config.FIGURE_LEGEND_SIZE, frameon=True)
+
+    # Global model colour legend at the bottom
+    model_handles = [
+        plt.Line2D([0], [0], marker=markers[i % len(markers)],
+                   color=model_colors[i], linestyle="none",
+                   label=model_names[i], markersize=6)
+        for i in range(n_models)
+    ]
+    fig.legend(
+        handles=model_handles,
+        loc="lower center",
+        ncol=n_models,
+        fontsize=config.FIGURE_LEGEND_SIZE,
+        bbox_to_anchor=(0.5, -0.04),
+        frameon=True,
+    )
+
+    fig.suptitle(
+        "Figure 3: Model Performance Comparison (mean ± std, 5-fold Purged-Embargo CV)",
+        fontsize=config.FIGURE_TITLE_SIZE,
+    )
+    fig.tight_layout()
+
+    if fig_path is None:
+        out = config.FIGURES_DIR / f"figure3_model_ranking.{config.FIGURE_FORMAT}"
+    else:
+        out = fig_path  # type: ignore[assignment]
+
+    fig.savefig(out, dpi=config.FIGURE_DPI, bbox_inches="tight")
+    plt.close(fig)
+    logger.info("Figure 3 saved -> %s", out)
     return str(out)
 
 

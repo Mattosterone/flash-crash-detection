@@ -321,7 +321,7 @@ IG_BASELINE: str = "zero"               # baseline type: "zero" or "mean"
 # PLOTTING
 # ======================================================================
 FIGURE_DPI: int = 300
-FIGURE_FORMAT: str = "pdf"              # publication format
+FIGURE_FORMAT: str = "png"              # publication format
 FIGURE_STYLE: str = "seaborn-v0_8-whitegrid"
 FIGURE_PALETTE: str = "colorblind"      # accessible color palette
 FIGURE_FONT_SIZE: int = 11
