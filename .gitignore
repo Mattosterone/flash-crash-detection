@@ -15,6 +15,9 @@ data/raw/
 # Processed intermediates (regenerable)
 data/processed/
 
+# Submitted-v1 snapshot (read-only reference, 123 MB — do not commit)
+data/processed_submitted_v1/
+
 # Logs (regenerable)
 logs/
 
