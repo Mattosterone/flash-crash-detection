@@ -188,6 +188,47 @@ def save_result(
     return path
 
 
+def save_table(
+    df: pd.DataFrame,
+    name: str,
+    index: bool = True,
+) -> Path:
+    """Save a results table to TABLES_DIR as CSV, with _LIGHT suffix in light mode.
+
+    In lightweight mode a footer row is appended to warn that the numbers
+    are not for the paper.
+
+    Parameters
+    ----------
+    df : pd.DataFrame
+        Table to save.
+    name : str
+        File stem without extension (e.g. ``"table3_main_performance"``).
+    index : bool
+        Whether to include the DataFrame index in the CSV.
+
+    Returns
+    -------
+    Path
+        Absolute path of the written file.
+    """
+    path = config.table_path(name)
+    path.parent.mkdir(parents=True, exist_ok=True)
+
+    out = df.copy()
+    if config.LIGHTWEIGHT_MODE:
+        footer = pd.DataFrame(
+            [["LIGHTWEIGHT – not for paper"] + [""] * (len(df.columns) - 1)],
+            columns=df.columns,
+        )
+        out = pd.concat([out, footer], ignore_index=not index)
+
+    out.to_csv(path, index=index)
+    logger = logging.getLogger(__name__)
+    logger.info("Saved table %s -> %s  (shape=%s)", name, path, df.shape)
+    return path
+
+
 def load_result(
     name: str,
     subdir: Optional[Path] = None,

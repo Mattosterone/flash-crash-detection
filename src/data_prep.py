@@ -58,15 +58,22 @@ def load_raw_data(path: Path = config.RAW_DATA_FILE) -> pd.DataFrame:
         raise FileNotFoundError(f"Raw data file not found: {path}")
 
     if config.LIGHTWEIGHT_MODE:
-        # Count total rows (excluding header — CSV has no header so all rows are data)
+        # Count total rows (CSV has no header so all rows are data)
         total_rows = sum(1 for _ in open(path, "r"))
         skip_rows = max(0, total_rows - config.SAMPLE_ROWS)
-        logger.info(
-            "LIGHTWEIGHT MODE: using last %d of %d rows (skipping first %d)",
-            config.SAMPLE_ROWS,
-            total_rows,
-            skip_rows,
-        )
+        if total_rows <= config.SAMPLE_ROWS:
+            logger.info(
+                "LIGHTWEIGHT MODE: file has %d rows (<= SAMPLE_ROWS=%d); "
+                "using all rows for %s",
+                total_rows, config.SAMPLE_ROWS, config.MARKET,
+            )
+        else:
+            logger.info(
+                "LIGHTWEIGHT MODE: using last %d of %d rows (skipping first %d)",
+                config.SAMPLE_ROWS,
+                total_rows,
+                skip_rows,
+            )
         skiprows = range(1, skip_rows + 1) if skip_rows > 0 else None
     else:
         logger.info("Loading raw data from %s", path)

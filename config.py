@@ -3,12 +3,24 @@ config.py — Single source of truth for ALL project parameters.
 Master's Thesis: Leakage-Aware ML Framework for Flash Crash Detection
 """
 
+import os
 from pathlib import Path
 
 # ======================================================================
-# RUNTIME MODE — MEMORY CONSTRAINTS
+# RUNTIME MODE — read from environment BEFORE anything else
 # ======================================================================
-LIGHTWEIGHT_MODE: bool = False   # Set False when running on HPC
+# Set FCD_MODE=full (or pass --full to run_all.py) for paper results.
+# Default is "light" for development / smoke-test runs.
+RUN_MODE: str = os.environ.get("FCD_MODE", "light")
+if RUN_MODE not in {"light", "full"}:
+    raise ValueError(f"FCD_MODE must be 'light' or 'full', got {RUN_MODE!r}")
+
+# Market selector — both raw files share the same column layout
+MARKET: str = os.environ.get("FCD_MARKET", "EURUSD")
+if MARKET not in {"EURUSD", "ETHUSD"}:
+    raise ValueError(f"FCD_MARKET must be 'EURUSD' or 'ETHUSD', got {MARKET!r}")
+
+LIGHTWEIGHT_MODE: bool = RUN_MODE == "light"
 SAMPLE_ROWS: int = 200_000       # Use last N rows in lightweight mode
 USE_FLOAT32: bool = True         # Convert float64 -> float32 to halve memory
 
@@ -18,16 +30,20 @@ USE_FLOAT32: bool = True         # Convert float64 -> float32 to halve memory
 PROJECT_ROOT = Path(__file__).resolve().parent
 DATA_DIR = PROJECT_ROOT / "data"
 RAW_DATA_DIR = DATA_DIR / "raw"
-PROCESSED_DATA_DIR = DATA_DIR / "processed"
-RESULTS_DIR = PROJECT_ROOT / "results"
+
+# Separated per market and run mode — never mix light and full outputs
+PROCESSED_DATA_DIR = DATA_DIR / "processed" / MARKET / RUN_MODE
+RESULTS_DIR = PROJECT_ROOT / "results" / f"revision_{RUN_MODE}" / MARKET
 TABLES_DIR = RESULTS_DIR / "tables"
 FIGURES_DIR = RESULTS_DIR / "figures"
-LOGS_DIR = PROJECT_ROOT / "logs"
+OOF_DIR = RESULTS_DIR / "oof"
+EXPERIMENTS_DIR = RESULTS_DIR / "experiments"
+LOGS_DIR = RESULTS_DIR / "logs"
 
-RAW_DATA_FILE = RAW_DATA_DIR / "EURUSD_1.csv"
+RAW_DATA_FILE = RAW_DATA_DIR / f"{MARKET}_1.csv"
 
 # Ensure output directories exist at import time
-for _dir in [PROCESSED_DATA_DIR, TABLES_DIR, FIGURES_DIR, LOGS_DIR]:
+for _dir in [PROCESSED_DATA_DIR, TABLES_DIR, FIGURES_DIR, OOF_DIR, EXPERIMENTS_DIR, LOGS_DIR]:
     _dir.mkdir(parents=True, exist_ok=True)
 
 # ======================================================================
@@ -226,6 +242,9 @@ THRESHOLD_OPT_METRIC: str = "f1"        # optimize F1 on training fold
 THRESHOLD_SEARCH_GRID: int = 100        # number of threshold candidates [0,1]
 # Note: NEVER use hardcoded threshold 0.4658 (Bug #4 in CLAUDE.md)
 
+# Bootstrap iterations for confidence intervals
+BOOTSTRAP_N: int = 1000
+
 # ======================================================================
 # HYPERPARAMETER TUNING (RandomizedSearchCV)
 # ======================================================================
@@ -346,3 +365,39 @@ MODEL_COLORS: dict[str, str] = {
     "lstm": "#56B4E9",
     "gru": "#D55E00",
 }
+
+# ======================================================================
+# SMOKE BUDGET — light-mode caps for fast iteration
+# Applied automatically below when LIGHTWEIGHT_MODE is True.
+# Do NOT use SMOKE values directly in src/ modules; use the top-level
+# constants (DL_MAX_EPOCHS, TUNING_N_ITER, …) which are already patched.
+# ======================================================================
+SMOKE: dict = {
+    "DL_MAX_EPOCHS": 3,
+    "TUNING_N_ITER": 3,
+    "BOOTSTRAP_N": 50,
+    "IG_SAMPLES": 500,       # max events fed to IG explainer
+    "SHAP_SAMPLES": 500,     # max events fed to SHAP explainer
+    "WALK_FORWARD_TEST_MONTHS": 3,  # last N months used in walk-forward
+    "E4_GRID_CONFIGS": 2,    # number of barrier configs in E4 sensitivity grid
+}
+
+if LIGHTWEIGHT_MODE:
+    DL_MAX_EPOCHS = SMOKE["DL_MAX_EPOCHS"]
+    TUNING_N_ITER = SMOKE["TUNING_N_ITER"]
+    BOOTSTRAP_N = SMOKE["BOOTSTRAP_N"]
+
+# ======================================================================
+# PATH HELPERS
+# ======================================================================
+
+def table_path(name: str) -> Path:
+    """Return TABLES_DIR / <name>[_LIGHT].csv, auto-suffixed in light mode."""
+    suffix = "_LIGHT" if LIGHTWEIGHT_MODE else ""
+    return TABLES_DIR / f"{name}{suffix}.csv"
+
+
+def figure_path(name: str, ext: str = "png") -> Path:
+    """Return FIGURES_DIR / <name>[_LIGHT].<ext>, auto-suffixed in light mode."""
+    suffix = "_LIGHT" if LIGHTWEIGHT_MODE else ""
+    return FIGURES_DIR / f"{name}{suffix}.{ext}"

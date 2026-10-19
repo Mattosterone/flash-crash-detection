@@ -10,8 +10,13 @@ Usage
 # Lightweight mode (fast, development; last 200K rows):
     python run_all.py
 
-# Full dataset (paper results; set LIGHTWEIGHT_MODE=False in config.py first):
+# Full dataset (paper results):
     python run_all.py --full
+    # or equivalently:
+    FCD_MODE=full python run_all.py
+
+# Different market:
+    FCD_MARKET=ETHUSD python run_all.py
 
 # Skip already-completed phases (resume after crash):
     python run_all.py --skip-to features
@@ -31,10 +36,23 @@ Phase order and expected runtimes (lightweight / full HPC):
   I    generate_remaining  Tables 1/2/6 + Figs 2/3/8 + Notebook  ~1 min
 """
 
-import argparse
-import gc
-import runpy
+import os
 import sys
+
+# ── Must set FCD_MODE env var BEFORE importing config ────────────────────────
+# config.py reads os.environ at import time; mutation afterwards has no effect
+# on already-resolved path constants.
+if "--full" in sys.argv:
+    os.environ["FCD_MODE"] = "full"
+elif "FCD_MODE" not in os.environ:
+    os.environ["FCD_MODE"] = "light"
+
+import argparse
+import datetime
+import gc
+import json
+import runpy
+import subprocess
 import time
 from pathlib import Path
 
@@ -54,6 +72,54 @@ def _elapsed(t0: float) -> str:
     return f"{s // 60}m {s % 60}s"
 
 
+def write_manifest(t_start: float) -> None:
+    """Write manifest.json with run provenance and data row counts."""
+    try:
+        sha = subprocess.check_output(
+            ["git", "rev-parse", "--short", "HEAD"],
+            cwd=str(config.PROJECT_ROOT), text=True, stderr=subprocess.DEVNULL,
+        ).strip()
+    except Exception:
+        sha = "unknown"
+
+    counts: dict = {}
+    import pandas as pd
+    for name in ["df_clean", "cusum_events", "labels_adaptive", "labels_standard",
+                 "X_y_adaptive"]:
+        fp = config.PROCESSED_DATA_DIR / f"{name}.parquet"
+        try:
+            counts[name] = len(pd.read_parquet(fp, columns=[]))
+        except Exception:
+            counts[name] = None
+
+    manifest = {
+        "run_mode": config.RUN_MODE,
+        "market": config.MARKET,
+        "lightweight_mode": config.LIGHTWEIGHT_MODE,
+        "git_sha": sha,
+        "timestamp": datetime.datetime.utcnow().isoformat() + "Z",
+        "wall_seconds": round(time.time() - t_start, 1),
+        "data_counts": counts,
+        "config": {
+            "SAMPLE_ROWS": config.SAMPLE_ROWS,
+            "CUSUM_THRESHOLD_MULTIPLIER": config.CUSUM_THRESHOLD_MULTIPLIER,
+            "TBM_PROFIT_TAKING": config.TBM_PROFIT_TAKING,
+            "TBM_STOP_LOSS": config.TBM_STOP_LOSS,
+            "TBM_HORIZON_BARS": config.TBM_HORIZON_BARS,
+            "CV_N_SPLITS": config.CV_N_SPLITS,
+            "CV_PCT_EMBARGO": config.CV_PCT_EMBARGO,
+            "DL_LOOKBACK": config.DL_LOOKBACK,
+            "DL_MAX_EPOCHS": config.DL_MAX_EPOCHS,
+            "TUNING_N_ITER": config.TUNING_N_ITER,
+            "RANDOM_SEED": config.RANDOM_SEED,
+            "SMOKE": config.SMOKE if config.LIGHTWEIGHT_MODE else None,
+        },
+    }
+    out = config.RESULTS_DIR / "manifest.json"
+    out.write_text(json.dumps(manifest, indent=2, default=str))
+    logger.info("Manifest written: %s", out)
+
+
 def run_phase(name: str) -> None:
     """Run a single phase and log timing."""
     t0 = time.time()
@@ -66,27 +132,21 @@ def run_phase(name: str) -> None:
         run_phase_a(); run_phase_b(); run_phase_c()
 
     elif name == "features":
-        # Phase 3: feature engineering
         runpy.run_module("src.features", run_name="__main__", alter_sys=True)
 
     elif name == "models_ml":
-        # Phase 5: ML model training
         runpy.run_module("src.models_ml", run_name="__main__", alter_sys=True)
 
     elif name == "models_dl":
-        # Phase 6: DL model training
         runpy.run_module("src.models_dl", run_name="__main__", alter_sys=True)
 
     elif name == "evaluation":
-        # Phase 7: labeling + leakage experiments
         runpy.run_module("src.evaluation", run_name="__main__", alter_sys=True)
 
     elif name == "robustness":
-        # Phase 9: robustness checks
         runpy.run_module("src.robustness", run_name="__main__", alter_sys=True)
 
     elif name == "final":
-        # Phase 10: remaining tables, figures, notebook
         runpy.run_path(
             str(config.PROJECT_ROOT / "generate_remaining.py"),
             run_name="__main__",
@@ -101,7 +161,7 @@ def main() -> None:
     parser.add_argument(
         "--full",
         action="store_true",
-        help="Set LIGHTWEIGHT_MODE=False at runtime (override config.py)",
+        help="Run in full mode (FCD_MODE=full); must be set before any imports",
     )
     parser.add_argument(
         "--skip-to",
@@ -112,19 +172,20 @@ def main() -> None:
     )
     args = parser.parse_args()
 
-    if args.full:
-        config.LIGHTWEIGHT_MODE = False
-        logger.info("FULL MODE: LIGHTWEIGHT_MODE overridden to False")
-    else:
-        logger.info(
-            "LIGHTWEIGHT_MODE=%s (last %d rows)",
-            config.LIGHTWEIGHT_MODE,
-            config.SAMPLE_ROWS,
-        )
+    logger.info(
+        "RUN_MODE=%s  MARKET=%s  LIGHTWEIGHT_MODE=%s  (last %d rows)",
+        config.RUN_MODE,
+        config.MARKET,
+        config.LIGHTWEIGHT_MODE,
+        config.SAMPLE_ROWS,
+    )
+    logger.info("PROCESSED_DATA_DIR: %s", config.PROCESSED_DATA_DIR)
+    logger.info("RESULTS_DIR:        %s", config.RESULTS_DIR)
+    if config.LIGHTWEIGHT_MODE:
+        logger.warning("LIGHTWEIGHT MODE — outputs tagged _LIGHT, not for paper")
 
     set_reproducibility(config.RANDOM_SEED)
 
-    # Determine which phases to run
     start_idx = 0
     if args.skip_to:
         start_idx = PHASE_ORDER.index(args.skip_to)
@@ -134,6 +195,8 @@ def main() -> None:
     t_total = time.time()
     for phase in PHASE_ORDER[start_idx:]:
         run_phase(phase)
+
+    write_manifest(t_total)
 
     logger.info("=" * 60)
     logger.info("ALL PHASES COMPLETE in %s", _elapsed(t_total))

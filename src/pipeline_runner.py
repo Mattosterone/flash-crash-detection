@@ -184,7 +184,7 @@ def main() -> None:
     run_phase_c()
 
     logger.info("=" * 60)
-    logger.info("Pipeline complete. All outputs in data/processed/")
+    logger.info("Pipeline complete. Outputs in %s", config.PROCESSED_DATA_DIR)
     logger.info("=" * 60)
 
 
