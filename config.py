@@ -275,6 +275,9 @@ ML_TUNING_SPACE: dict = {
         "min_samples_leaf": [1, 5, 10],
         "max_features": ["sqrt", "log2", 0.5],
     },
+    "logreg": {
+        "C": [0.01, 0.1, 1.0, 10.0, 100.0],
+    },
 }
 
 # ======================================================================
@@ -329,12 +332,126 @@ ROBUSTNESS_FEATURE_SUBSETS: list[str] = [
 ]
 
 # ======================================================================
+# LABEL VARIANTS (E1–E4: ablation A0–A5)
+# ======================================================================
+# A0 = standard TBM (baseline); A1 = adaptive as-run (submitted v1);
+# A2 = adaptive as described in paper; A3 = placebo of A1;
+# A4 = lower-barrier-only of A1; A5 = prevalence-matched standard.
+LABEL_VARIANTS: dict = {
+    "A0": {
+        "mode": "standard",
+        "pt": TBM_PROFIT_TAKING,
+        "sl": TBM_STOP_LOSS,
+        "description": "Standard TBM, PT=SL=5σ",
+    },
+    "A1": {
+        "mode": "adaptive",
+        "lambda": {"low": 0.4, "normal": 1.0, "high": 0.2},
+        "q": (0.25, 0.75),
+        "rank_window": 100,
+        "scale_mode": "both",
+        "description": "Adaptive as-run (submitted v1)",
+    },
+    "A2": {
+        "mode": "adaptive",
+        "lambda": {"low": 0.75, "normal": 1.0, "high": 1.25},
+        "q": (0.25, 0.75),
+        "rank_window": 1440,
+        "scale_mode": "both",
+        "description": "Adaptive as described in paper (λ 0.75/1.0/1.25, window 1440)",
+    },
+    "A3": {
+        "mode": "placebo",
+        "lambda": {"low": 0.4, "normal": 1.0, "high": 0.2},
+        "q": (0.25, 0.75),
+        "rank_window": 100,
+        "scale_mode": "both",
+        "description": "Placebo: A1 with day-block permuted regimes",
+    },
+    "A4": {
+        "mode": "adaptive",
+        "lambda": {"low": 0.4, "normal": 1.0, "high": 0.2},
+        "q": (0.25, 0.75),
+        "rank_window": 100,
+        "scale_mode": "lower_only",
+        "description": "Lower-only adaptive (A1, lower barrier scaled only)",
+    },
+    "A5": {
+        "mode": "standard_prevalence_matched",
+        "description": "Standard TBM with PT/SL tuned to match A1 positive rate",
+    },
+}
+
+# ======================================================================
+# E4 SENSITIVITY GRID
+# ======================================================================
+E4_CUSUM_M_VALUES: list = [2.0, 2.5, 3.0, 3.5, 4.0]
+E4_HORIZON_VALUES: list = [30, 60, 120]
+E4_Q_VALUES: list = [(0.2, 0.8), (0.25, 0.75), (0.33, 0.67)]
+E4_LAMBDA_SETS: dict = {
+    "as_run":  {"low": 0.4,  "normal": 1.0, "high": 0.2},
+    "paper":   {"low": 0.75, "normal": 1.0, "high": 1.25},
+    "mild":    {"low": 0.9,  "normal": 1.0, "high": 1.1},
+    "inverse": {"low": 0.2,  "normal": 1.0, "high": 0.4},
+}
+E4_WINDOW_VALUES: list = [100, 480, 1440]
+
+# ======================================================================
+# LOGISTIC REGRESSION PARAMETERS
+# ======================================================================
+LOGREG_PARAMS: dict = {
+    "penalty": "l2",
+    "class_weight": "balanced",
+    "solver": "lbfgs",
+    "max_iter": 1000,
+    "random_state": RANDOM_SEED,
+    "n_jobs": -1,
+}
+LOGREG_C_VALUES: list = [0.01, 0.1, 1.0, 10.0, 100.0]
+
+# ======================================================================
+# TRANSFORMER DL MODEL
+# ======================================================================
+TRANSFORMER_D_MODEL: int = 64
+TRANSFORMER_NHEAD: int = 4
+TRANSFORMER_FF_DIM: int = 128
+TRANSFORMER_N_LAYERS: int = 2
+TRANSFORMER_DROPOUT: float = 0.1
+
+# ======================================================================
+# TCN (TEMPORAL CONVOLUTIONAL NETWORK) MODEL
+# ======================================================================
+TCN_CHANNELS: int = 64
+TCN_KERNEL_SIZE: int = 3
+TCN_DILATIONS: tuple = (1, 2, 4)
+TCN_DROPOUT: float = 0.1
+
+# ======================================================================
+# WALK-FORWARD PARAMETERS (E7)
+# ======================================================================
+WF_RETRAIN_SCHEDULES: list = ["never", "12m", "3m", "1m"]  # retrain frequencies
+WF_MODELS_ML: list = ["lgbm"]           # ML models for all retrain schedules
+WF_MODELS_DL: list = ["gru"]            # DL models for never + 3m
+WF_DEPLOY_LATENCY_REPS: int = 1000      # repetitions for p50/p99 latency
+WF_PSI_BINS: int = 10                   # PSI histogram bins
+
+# ======================================================================
+# SIGNIFICANCE TEST PARAMETERS (E6)
+# ======================================================================
+SIG_GRU_LOOKBACK_VALUES: list = [5, 10, 20, 40]  # lookback ablation for GRU
+SIG_LAG_FEATURES_K: int = 6            # top-k features for lag augmentation
+SIG_LAG_MAX: int = 5                   # max lag order
+SIG_ROLLING_WINDOW: int = 20           # rolling mean/std window for lag trees
+
+# ======================================================================
 # SHAP / INTERPRETABILITY
 # ======================================================================
 SHAP_BACKGROUND_SAMPLES: int = 100      # TreeExplainer background sample size
 SHAP_MAX_DISPLAY: int = 18              # features to show in summary plot
 IG_N_STEPS: int = 50                    # Integrated Gradients approximation steps
 IG_BASELINE: str = "zero"               # baseline type: "zero" or "mean"
+SHAP_CAP_FULL: int = 20_000             # max events for SHAP in full mode
+SHAP_CAP_LIGHT: int = 500               # max events for SHAP in light mode
 
 # ======================================================================
 # PLOTTING
@@ -353,17 +470,23 @@ MODEL_DISPLAY_NAMES: dict[str, str] = {
     "lgbm": "LightGBM",
     "xgboost": "XGBoost",
     "rf": "Random Forest",
+    "logreg": "Logistic Regression",
     "rnn": "RNN",
     "lstm": "LSTM",
     "gru": "GRU",
+    "transformer": "Transformer",
+    "tcn": "TCN",
 }
 MODEL_COLORS: dict[str, str] = {
     "lgbm": "#0072B2",
     "xgboost": "#E69F00",
     "rf": "#009E73",
+    "logreg": "#F0E442",
     "rnn": "#CC79A7",
     "lstm": "#56B4E9",
     "gru": "#D55E00",
+    "transformer": "#009E73",
+    "tcn": "#56B4E9",
 }
 
 # ======================================================================

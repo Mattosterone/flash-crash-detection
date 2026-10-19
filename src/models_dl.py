@@ -2,10 +2,12 @@
 models_dl.py — Module 8: Deep learning model training under Purged-Embargo CV.
 Master's Thesis: Leakage-Aware ML Framework for Flash Crash Detection
 
-Implements leakage-aware training pipelines for three recurrent models:
+Implements leakage-aware training pipelines for five DL models:
   - Vanilla RNN
   - LSTM
   - GRU
+  - Transformer (learned positional embedding, TransformerEncoder)
+  - TCN (Temporal Convolutional Network with dilated causal convolutions)
 
 Leakage safeguards per fold (non-negotiable, see CLAUDE.md):
   1. Feature scaling fit on TRAIN ONLY; test transformed with train scaler.
@@ -26,14 +28,20 @@ SequenceDataset
 CrashDetector
     Recurrent model: RNN/LSTM/GRU -> Dropout -> Linear -> Sigmoid.
 
+TransformerCrashDetector
+    Transformer model with learned positional embedding.
+
+TCNCrashDetector
+    Temporal Convolutional Network with dilated causal convolutions.
+
 create_dl_models(input_size)
-    Build initial model configs for all three DL architectures.
+    Build initial model configs for all five DL architectures.
 
 train_evaluate_dl(X, y, t1, weights, model_name, model_class, cv, device)
     Full purged-CV pipeline for one DL model; returns per-fold + aggregate metrics.
 
 run_all_dl_models(X, y, t1, weights)
-    Train & evaluate all 3 DL models; returns DataFrame for Table 3.
+    Train & evaluate all 5 DL models; returns DataFrame for Table 3.
 """
 
 import copy
@@ -207,6 +215,228 @@ class CrashDetector(nn.Module):
 
 
 # ======================================================================
+# TRANSFORMER CRASH DETECTOR
+# ======================================================================
+
+class TransformerCrashDetector(nn.Module):
+    """Transformer-based crash-detection classifier.
+
+    Architecture:
+        Input (batch, seq_len, input_size)
+          -> Linear projection (input_size -> d_model)
+          -> Learned positional embedding (seq_len -> d_model)
+          -> TransformerEncoder (n_layers x TransformerEncoderLayer)
+          -> Last token hidden state
+          -> Dropout
+          -> Linear(d_model -> 1)
+          -> Sigmoid
+        Output (batch, 1) — crash probability in [0, 1].
+
+    Parameters
+    ----------
+    input_size : int
+        Number of features per time step.
+    d_model : int
+        Model dimensionality (must be divisible by nhead).
+    nhead : int
+        Number of attention heads.
+    ff_dim : int
+        Feed-forward hidden dimension in each TransformerEncoderLayer.
+    n_layers : int
+        Number of stacked TransformerEncoderLayers.
+    dropout : float
+        Dropout in the TransformerEncoderLayer and before the output head.
+    max_seq_len : int
+        Maximum sequence length for the positional embedding table.
+    """
+
+    def __init__(
+        self,
+        input_size: int,
+        d_model: int = config.TRANSFORMER_D_MODEL,
+        nhead: int = config.TRANSFORMER_NHEAD,
+        ff_dim: int = config.TRANSFORMER_FF_DIM,
+        n_layers: int = config.TRANSFORMER_N_LAYERS,
+        dropout: float = config.TRANSFORMER_DROPOUT,
+        max_seq_len: int = 200,
+    ) -> None:
+        super().__init__()
+        self.d_model = d_model
+        self.input_proj = nn.Linear(input_size, d_model)
+        self.pos_emb = nn.Embedding(max_seq_len, d_model)
+        encoder_layer = nn.TransformerEncoderLayer(
+            d_model=d_model,
+            nhead=nhead,
+            dim_feedforward=ff_dim,
+            dropout=dropout,
+            batch_first=True,
+            norm_first=False,
+        )
+        self.encoder = nn.TransformerEncoder(encoder_layer, num_layers=n_layers)
+        self.dropout = nn.Dropout(p=dropout)
+        self.fc = nn.Linear(d_model, 1)
+        self.sigmoid = nn.Sigmoid()
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """Forward pass.
+
+        Parameters
+        ----------
+        x : torch.Tensor
+            Shape (batch, seq_len, input_size).
+
+        Returns
+        -------
+        torch.Tensor
+            Shape (batch, 1) — crash probabilities in [0, 1].
+        """
+        batch_size, seq_len, _ = x.shape
+
+        # Project input features to d_model
+        h = self.input_proj(x)              # (batch, seq_len, d_model)
+
+        # Add learned positional embedding
+        positions = torch.arange(seq_len, device=x.device).unsqueeze(0)  # (1, seq_len)
+        h = h + self.pos_emb(positions)     # (batch, seq_len, d_model)
+
+        # Transformer encoder
+        h = self.encoder(h)                 # (batch, seq_len, d_model)
+
+        # Take the last token's representation
+        last = h[:, -1, :]                  # (batch, d_model)
+        last = self.dropout(last)
+        prob = self.sigmoid(self.fc(last))  # (batch, 1)
+        return prob
+
+
+# ======================================================================
+# TCN CRASH DETECTOR
+# ======================================================================
+
+class _CausalConv1dBlock(nn.Module):
+    """One dilated causal Conv1d block with residual connection.
+
+    Applies:  Conv1d (causal padding) -> ReLU -> Dropout
+              + residual (identity or 1x1 conv if channels differ).
+
+    Parameters
+    ----------
+    in_channels : int
+    out_channels : int
+    kernel_size : int
+    dilation : int
+    dropout : float
+    """
+
+    def __init__(
+        self,
+        in_channels: int,
+        out_channels: int,
+        kernel_size: int,
+        dilation: int,
+        dropout: float,
+    ) -> None:
+        super().__init__()
+        # Causal padding: pad left so the output at position t does not
+        # depend on any input at position > t.
+        self.padding = (kernel_size - 1) * dilation
+        self.conv = nn.Conv1d(
+            in_channels, out_channels,
+            kernel_size=kernel_size,
+            dilation=dilation,
+            padding=self.padding,
+        )
+        self.relu = nn.ReLU()
+        self.dropout = nn.Dropout(p=dropout)
+        self.residual = (
+            nn.Conv1d(in_channels, out_channels, kernel_size=1)
+            if in_channels != out_channels
+            else nn.Identity()
+        )
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        # x: (batch, channels, seq_len)
+        out = self.conv(x)
+        # Remove the right-side padding to restore original sequence length
+        out = out[:, :, : -self.padding] if self.padding > 0 else out
+        out = self.relu(out)
+        out = self.dropout(out)
+        return out + self.residual(x)
+
+
+class TCNCrashDetector(nn.Module):
+    """Temporal Convolutional Network crash-detection classifier.
+
+    Architecture:
+        Input (batch, seq_len, input_size)
+          -> Transpose to (batch, input_size, seq_len)
+          -> 3 × dilated causal Conv1d blocks (dilations 1, 2, 4)
+          -> Global average pooling over time dimension
+          -> Dropout
+          -> Linear(channels -> 1)
+          -> Sigmoid
+        Output (batch, 1) — crash probability in [0, 1].
+
+    Parameters
+    ----------
+    input_size : int
+        Number of features per time step.
+    channels : int
+        Number of output channels in each Conv1d block.
+    kernel_size : int
+        Convolution kernel width.
+    dilations : tuple[int, ...]
+        Dilation factors for each block (one block per dilation value).
+    dropout : float
+        Dropout inside each block and before the output head.
+    """
+
+    def __init__(
+        self,
+        input_size: int,
+        channels: int = config.TCN_CHANNELS,
+        kernel_size: int = config.TCN_KERNEL_SIZE,
+        dilations: tuple = config.TCN_DILATIONS,
+        dropout: float = config.TCN_DROPOUT,
+    ) -> None:
+        super().__init__()
+        layers = []
+        in_ch = input_size
+        for d in dilations:
+            layers.append(
+                _CausalConv1dBlock(in_ch, channels, kernel_size, dilation=d, dropout=dropout)
+            )
+            in_ch = channels
+        self.tcn = nn.Sequential(*layers)
+        self.dropout = nn.Dropout(p=dropout)
+        self.fc = nn.Linear(channels, 1)
+        self.sigmoid = nn.Sigmoid()
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """Forward pass.
+
+        Parameters
+        ----------
+        x : torch.Tensor
+            Shape (batch, seq_len, input_size).
+
+        Returns
+        -------
+        torch.Tensor
+            Shape (batch, 1) — crash probabilities in [0, 1].
+        """
+        # Conv1d expects (batch, channels, seq_len)
+        h = x.transpose(1, 2)           # (batch, input_size, seq_len)
+        h = self.tcn(h)                  # (batch, channels, seq_len)
+
+        # Global average pooling over the time dimension
+        h = h.mean(dim=-1)               # (batch, channels)
+        h = self.dropout(h)
+        prob = self.sigmoid(self.fc(h))  # (batch, 1)
+        return prob
+
+
+# ======================================================================
 # MODEL FACTORY
 # ======================================================================
 
@@ -231,10 +461,45 @@ def create_dl_models(input_size: int) -> dict[str, dict[str, Any]]:
         "num_layers": config.DL_NUM_LAYERS,
         "dropout": config.DL_DROPOUT,
     }
+    lookback = _effective_lookback()
     return {
-        "rnn":  {"rnn_type": "RNN",  "init_kwargs": {**common, "rnn_type": "RNN"}},
-        "lstm": {"rnn_type": "LSTM", "init_kwargs": {**common, "rnn_type": "LSTM"}},
-        "gru":  {"rnn_type": "GRU",  "init_kwargs": {**common, "rnn_type": "GRU"}},
+        "rnn": {
+            "model_class": CrashDetector,
+            "rnn_type": "RNN",
+            "init_kwargs": {**common, "rnn_type": "RNN"},
+        },
+        "lstm": {
+            "model_class": CrashDetector,
+            "rnn_type": "LSTM",
+            "init_kwargs": {**common, "rnn_type": "LSTM"},
+        },
+        "gru": {
+            "model_class": CrashDetector,
+            "rnn_type": "GRU",
+            "init_kwargs": {**common, "rnn_type": "GRU"},
+        },
+        "transformer": {
+            "model_class": TransformerCrashDetector,
+            "init_kwargs": {
+                "input_size": input_size,
+                "d_model": config.TRANSFORMER_D_MODEL,
+                "nhead": config.TRANSFORMER_NHEAD,
+                "ff_dim": config.TRANSFORMER_FF_DIM,
+                "n_layers": config.TRANSFORMER_N_LAYERS,
+                "dropout": config.TRANSFORMER_DROPOUT,
+                "max_seq_len": lookback + 10,  # slight headroom
+            },
+        },
+        "tcn": {
+            "model_class": TCNCrashDetector,
+            "init_kwargs": {
+                "input_size": input_size,
+                "channels": config.TCN_CHANNELS,
+                "kernel_size": config.TCN_KERNEL_SIZE,
+                "dilations": config.TCN_DILATIONS,
+                "dropout": config.TCN_DROPOUT,
+            },
+        },
     }
 
 
@@ -718,8 +983,9 @@ def train_evaluate_dl(
             model_name, fold_num, pos_w,
         )
 
-        # ── Instantiate fresh model ──────────────────────────────────────
-        model = CrashDetector(**model_cfg["init_kwargs"])
+        # ── Instantiate fresh model (supports CrashDetector, Transformer, TCN) ─
+        model_cls = model_cfg.get("model_class", CrashDetector)
+        model = model_cls(**model_cfg["init_kwargs"])
 
         # ── Train ────────────────────────────────────────────────────────
         t_start = time.perf_counter()
@@ -890,8 +1156,8 @@ def run_all_dl_models(
 
     Side effects
     ------------
-    Saves each model's best fold (highest test PR-AUC) as a pickle under
-    ``config.PROCESSED_DATA_DIR / "models" / "<model_name>_best.pkl"``.
+    Saves each model's best fold (highest test PR-AUC) as a pickle (state_dict)
+    under ``config.PROCESSED_DATA_DIR / "models" / "<model_name>_best.pkl"``.
     Saves ``results/tables/table3_dl_part.csv``.
     """
     if device is None:

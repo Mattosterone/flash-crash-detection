@@ -633,24 +633,32 @@ def _load_best_ml_model(model_name: str) -> Any:
     return model
 
 
-def _load_best_dl_model(model_name: str) -> "CrashDetector":
+def _load_best_dl_model(model_name: str) -> Any:
     """Reconstruct the best DL model from its saved state_dict.
+
+    Supports CrashDetector (rnn/lstm/gru), TransformerCrashDetector,
+    and TCNCrashDetector.
 
     Parameters
     ----------
     model_name : str
-        One of ``"rnn"``, ``"lstm"``, ``"gru"``.
+        One of ``"rnn"``, ``"lstm"``, ``"gru"``, ``"transformer"``, ``"tcn"``.
 
     Returns
     -------
-    CrashDetector
-        Model in eval mode, on CPU (interpretability does not require GPU).
+    nn.Module
+        Model in eval mode on CPU.
 
     Raises
     ------
     FileNotFoundError
         If the pickle file does not exist (Phase 6 not yet run).
     """
+    from src.models_dl import (
+        CrashDetector, TransformerCrashDetector, TCNCrashDetector,
+        _effective_lookback,
+    )
+
     pkl_path = config.PROCESSED_DATA_DIR / "models" / f"{model_name}_best.pkl"
     if not pkl_path.exists():
         raise FileNotFoundError(
@@ -660,14 +668,36 @@ def _load_best_dl_model(model_name: str) -> "CrashDetector":
     with open(pkl_path, "rb") as f:
         state_dict = pickle.load(f)
 
-    rnn_type = model_name.upper()   # "rnn" -> "RNN", etc.
-    model = CrashDetector(
-        input_size=config.N_FEATURES,
-        hidden_size=config.DL_HIDDEN_SIZE,
-        num_layers=config.DL_NUM_LAYERS,
-        dropout=config.DL_DROPOUT,
-        rnn_type=rnn_type,
-    )
+    if model_name in ("rnn", "lstm", "gru"):
+        model = CrashDetector(
+            input_size=config.N_FEATURES,
+            hidden_size=config.DL_HIDDEN_SIZE,
+            num_layers=config.DL_NUM_LAYERS,
+            dropout=config.DL_DROPOUT,
+            rnn_type=model_name.upper(),
+        )
+    elif model_name == "transformer":
+        lookback = _effective_lookback()
+        model = TransformerCrashDetector(
+            input_size=config.N_FEATURES,
+            d_model=config.TRANSFORMER_D_MODEL,
+            nhead=config.TRANSFORMER_NHEAD,
+            ff_dim=config.TRANSFORMER_FF_DIM,
+            n_layers=config.TRANSFORMER_N_LAYERS,
+            dropout=config.TRANSFORMER_DROPOUT,
+            max_seq_len=lookback + 10,
+        )
+    elif model_name == "tcn":
+        model = TCNCrashDetector(
+            input_size=config.N_FEATURES,
+            channels=config.TCN_CHANNELS,
+            kernel_size=config.TCN_KERNEL_SIZE,
+            dilations=config.TCN_DILATIONS,
+            dropout=config.TCN_DROPOUT,
+        )
+    else:
+        raise ValueError(f"Unknown DL model name: {model_name!r}")
+
     model.load_state_dict(state_dict)
     model.eval()
     logger.info("Loaded best %s model ← %s", model_name, pkl_path)
@@ -722,6 +752,454 @@ def _build_sequences_for_ig(
         len(seqs), lookback, X_scaled.shape[1],
     )
     return seqs
+
+
+# ======================================================================
+# E8 — SIGNED IG HELPERS
+# ======================================================================
+
+def signed_ig_summary(attributions: np.ndarray) -> dict:
+    """Compute signed mean IG per feature and per timestep.
+
+    Unlike the existing IG analysis which uses |attribution|, this
+    returns SIGNED means to show whether a feature pushes predictions
+    toward or away from crash.
+
+    Parameters
+    ----------
+    attributions : np.ndarray
+        Shape (n_sequences, lookback, n_features).
+
+    Returns
+    -------
+    dict with keys:
+        ``signed_feature_mean`` : pd.DataFrame — feature, signed_mean_ig, rank
+        ``signed_temporal_mean``: pd.DataFrame — timestep, signed_mean_ig
+    """
+    feature_names = config.FEATURE_NAMES
+    n_seq, lookback, n_feat = attributions.shape
+
+    # Signed mean per feature: average over sequences and time
+    signed_feat = attributions.mean(axis=(0, 1))   # (n_feat,)
+
+    feat_df = pd.DataFrame({
+        "feature":        feature_names,
+        "signed_mean_ig": signed_feat,
+    }).sort_values("signed_mean_ig", key=abs, ascending=False).reset_index(drop=True)
+    feat_df["rank"] = np.arange(1, n_feat + 1)
+
+    # Signed mean per timestep: average over sequences and features
+    signed_temp = attributions.mean(axis=(0, 2))   # (lookback,)
+    temp_df = pd.DataFrame({
+        "timestep":       np.arange(-lookback + 1, 1),
+        "signed_mean_ig": signed_temp,
+    })
+
+    return {
+        "signed_feature_mean":  feat_df,
+        "signed_temporal_mean": temp_df,
+    }
+
+
+def plot_ig_heatmap(
+    attributions: np.ndarray,
+    model_name: str,
+    save_path: Optional[Path] = None,
+) -> None:
+    """Plot a heatmap of mean signed IG attributions: features × timesteps.
+
+    Parameters
+    ----------
+    attributions : np.ndarray
+        Shape (n_sequences, lookback, n_features).
+    model_name : str
+        Used in the figure title.
+    save_path : Path, optional
+        Defaults to config.FIGURES_DIR / "figure8_ig_heatmap.png".
+    """
+    if save_path is None:
+        save_path = config.figure_path("figure8_ig_heatmap")
+
+    feature_names = config.FEATURE_NAMES
+    n_seq, lookback, n_feat = attributions.shape
+
+    # Mean over sequences: (lookback, n_features) -> transpose to (n_features, lookback)
+    heat = attributions.mean(axis=0).T   # (n_features, lookback)
+
+    plt.style.use(config.FIGURE_STYLE)
+    fig, ax = plt.subplots(figsize=(12, 7))
+
+    # Symmetric colour scale around zero
+    vmax = np.abs(heat).max()
+    im = ax.imshow(
+        heat,
+        aspect="auto",
+        cmap="RdBu_r",
+        vmin=-vmax,
+        vmax=vmax,
+        origin="upper",
+    )
+
+    ax.set_yticks(np.arange(n_feat))
+    ax.set_yticklabels(feature_names, fontsize=config.FIGURE_TICK_SIZE)
+    timestep_labels = np.arange(-lookback + 1, 1)
+    step = max(1, lookback // 10)
+    ax.set_xticks(np.arange(0, lookback, step))
+    ax.set_xticklabels(timestep_labels[::step], fontsize=config.FIGURE_TICK_SIZE)
+
+    ax.set_xlabel("Timestep relative to event (bars)")
+    ax.set_title(
+        f"Integrated Gradients Heatmap — {model_name}\n"
+        f"(mean signed attribution, n={n_seq} sequences)",
+        fontsize=config.FIGURE_TITLE_SIZE,
+    )
+
+    cbar = plt.colorbar(im, ax=ax, fraction=0.03, pad=0.04)
+    cbar.set_label("Mean signed IG attribution", fontsize=config.FIGURE_LABEL_SIZE)
+
+    plt.tight_layout()
+    plt.savefig(save_path, dpi=config.FIGURE_DPI, bbox_inches="tight")
+    plt.close("all")
+    logger.info("IG heatmap saved -> %s", save_path)
+
+
+# ======================================================================
+# E8 — SHAP DEPENDENCE PLOTS AND REGIME ANALYSIS
+# ======================================================================
+
+def plot_shap_dependence_top5(
+    shap_values: np.ndarray,
+    X_sample: pd.DataFrame,
+    top_features: Optional[list[str]] = None,
+    model_name: str = "LightGBM",
+    save_path: Optional[Path] = None,
+) -> None:
+    """SHAP dependence plots for the top-5 most important features.
+
+    Parameters
+    ----------
+    shap_values : np.ndarray
+        Shape (n_samples, n_features) — positive-class SHAP values.
+    X_sample : pd.DataFrame
+        Subsampled feature matrix aligned with shap_values.
+    top_features : list[str], optional
+        Feature names to plot.  If None, uses the top-5 by mean |SHAP|.
+    model_name : str
+        Used in the figure suptitle.
+    save_path : Path, optional
+        Defaults to config.FIGURES_DIR / "figure7b_shap_dependence.png".
+    """
+    import shap
+
+    if save_path is None:
+        save_path = config.figure_path("figure7b_shap_dependence")
+
+    if top_features is None:
+        mean_abs = np.abs(shap_values).mean(axis=0)
+        top_idx = np.argsort(mean_abs)[::-1][:5]
+        top_features = [X_sample.columns[i] for i in top_idx]
+
+    plt.style.use(config.FIGURE_STYLE)
+    fig, axes = plt.subplots(1, 5, figsize=(20, 4))
+    for ax, feat in zip(axes, top_features):
+        shap.dependence_plot(
+            feat,
+            shap_values,
+            X_sample,
+            ax=ax,
+            show=False,
+        )
+        ax.set_title(feat, fontsize=config.FIGURE_LABEL_SIZE)
+
+    fig.suptitle(
+        f"SHAP Dependence Plots — {model_name} (Top-5 Features)",
+        fontsize=config.FIGURE_TITLE_SIZE,
+        y=1.01,
+    )
+    plt.tight_layout()
+    plt.savefig(save_path, dpi=config.FIGURE_DPI, bbox_inches="tight")
+    plt.close("all")
+    logger.info("SHAP dependence plots saved -> %s", save_path)
+
+
+def shap_by_regime(
+    shap_values: np.ndarray,
+    X_sample: pd.DataFrame,
+    volatility_col: str = "volatility",
+    q_low: float = 0.25,
+    q_high: float = 0.75,
+) -> pd.DataFrame:
+    """Compute mean |SHAP| by volatility regime (low / normal / high).
+
+    Regime is defined by the percentile rank of the ``volatility_col``
+    feature within X_sample.
+
+    Parameters
+    ----------
+    shap_values : np.ndarray
+        Shape (n_samples, n_features) — positive-class SHAP values.
+    X_sample : pd.DataFrame
+        Feature matrix aligned with shap_values.
+    volatility_col : str
+        Column name used to define the regime (default ``"volatility"``).
+    q_low, q_high : float
+        Quantile thresholds for low and high regime.
+
+    Returns
+    -------
+    pd.DataFrame
+        Index: feature names.  Columns: low_mean_abs, normal_mean_abs,
+        high_mean_abs.
+    """
+    feature_names = list(X_sample.columns)
+    abs_shap = np.abs(shap_values)   # (n_samples, n_features)
+
+    if volatility_col not in X_sample.columns:
+        logger.warning(
+            "shap_by_regime: column '%s' not in X_sample — using first feature",
+            volatility_col,
+        )
+        volatility_col = feature_names[0]
+
+    vol = X_sample[volatility_col].values
+    lo_thr = np.quantile(vol, q_low)
+    hi_thr = np.quantile(vol, q_high)
+
+    low_mask   = vol <= lo_thr
+    high_mask  = vol >= hi_thr
+    norm_mask  = ~low_mask & ~high_mask
+
+    def _mean_or_nan(arr: np.ndarray, mask: np.ndarray) -> np.ndarray:
+        return arr[mask].mean(axis=0) if mask.sum() > 0 else np.full(arr.shape[1], np.nan)
+
+    low_mean   = _mean_or_nan(abs_shap, low_mask)
+    norm_mean  = _mean_or_nan(abs_shap, norm_mask)
+    high_mean  = _mean_or_nan(abs_shap, high_mask)
+
+    result = pd.DataFrame({
+        "feature":          feature_names,
+        "low_mean_abs":     low_mean,
+        "normal_mean_abs":  norm_mean,
+        "high_mean_abs":    high_mean,
+    })
+    logger.info(
+        "SHAP by regime: low=%d, normal=%d, high=%d events",
+        int(low_mask.sum()), int(norm_mask.sum()), int(high_mask.sum()),
+    )
+    return result
+
+
+# ======================================================================
+# E8 — SPEARMAN RANKING COMPARISON
+# ======================================================================
+
+def spearman_shap_ig(
+    shap_fi: pd.DataFrame,
+    ig_fi: pd.DataFrame,
+) -> dict[str, float]:
+    """Compute Spearman correlation between SHAP and IG feature rankings.
+
+    Parameters
+    ----------
+    shap_fi : pd.DataFrame
+        Output of shap_analysis()["feature_importance"].
+        Must have columns: ``feature``, ``rank``.
+    ig_fi : pd.DataFrame
+        Output of integrated_gradients_analysis()["feature_importance"].
+        Must have columns: ``feature``, ``rank``.
+
+    Returns
+    -------
+    dict with keys: rho (Spearman ρ), p_value.
+    """
+    from scipy import stats as sp_stats
+
+    # Align by feature name
+    merged = shap_fi[["feature", "rank"]].rename(columns={"rank": "shap_rank"}).merge(
+        ig_fi[["feature", "rank"]].rename(columns={"rank": "ig_rank"}),
+        on="feature",
+        how="inner",
+    )
+    if len(merged) < 3:
+        return {"rho": float("nan"), "p_value": float("nan")}
+
+    rho, p_val = sp_stats.spearmanr(merged["shap_rank"], merged["ig_rank"])
+    logger.info(
+        "Spearman SHAP vs IG ranking: rho=%.4f  p=%.4f  (n=%d features)",
+        rho, p_val, len(merged),
+    )
+    return {"rho": float(rho), "p_value": float(p_val)}
+
+
+# ======================================================================
+# E8 ORCHESTRATOR — extended interpretability (E8)
+# ======================================================================
+
+def run_e8_analysis(
+    X: pd.DataFrame,
+    y: pd.Series,
+    label_variant: str = "A1",
+) -> None:
+    """Run E8: extended SHAP + signed IG analysis.
+
+    Extends run_interpretability_analysis with:
+      - Per-fold SHAP for LightGBM and XGBoost (cap SHAP_CAP_FULL / SHAP_CAP_LIGHT)
+      - SHAP dependence plots for top-5 features
+      - mean |SHAP| by volatility regime
+      - Signed IG for GRU per-fold model, baseline = training-fold mean
+      - Timestep IG heatmap
+      - Spearman correlation between SHAP and IG rankings
+
+    Parameters
+    ----------
+    X : pd.DataFrame
+        Full feature matrix (all events, 18 features), DatetimeIndex.
+    y : pd.Series
+        Binary labels aligned with X.
+    label_variant : str
+        Label variant used for OOF lookup (default ``"A1"``).
+    """
+    shap_cap = config.SHAP_CAP_LIGHT if config.LIGHTWEIGHT_MODE else config.SHAP_CAP_FULL
+    ig_cap   = config.SMOKE["IG_SAMPLES"] if config.LIGHTWEIGHT_MODE else 5_000
+
+    # ── Fit scaler on first 80% ──────────────────────────────────────────
+    n_train = int(len(X) * 0.8)
+    scaler = StandardScaler()
+    X_arr = X.values.astype(np.float32)
+    scaler.fit(X_arr[:n_train])
+    X_scaled_arr = scaler.transform(X_arr).astype(np.float32)
+    X_scaled_df = pd.DataFrame(X_scaled_arr, index=X.index, columns=X.columns)
+
+    # ── SHAP for LightGBM and XGBoost ───────────────────────────────────
+    shap_results: dict[str, dict] = {}
+    for ml_name in ["lgbm", "xgboost"]:
+        try:
+            ml_model = _load_best_ml_model(ml_name)
+        except FileNotFoundError:
+            logger.warning("E8: %s model not found — skipping SHAP", ml_name)
+            continue
+
+        n_samp = min(shap_cap, len(X_scaled_df))
+        logger.info("E8 SHAP for %s (n=%d events)", ml_name, n_samp)
+        shap_result = shap_analysis(
+            model=ml_model,
+            X=X_scaled_df,
+            n_samples=n_samp,
+            n_bootstrap=50 if config.LIGHTWEIGHT_MODE else 200,
+        )
+        shap_results[ml_name] = shap_result
+
+        # Beeswarm
+        plot_shap_summary(
+            shap_values=shap_result["shap_values"],
+            X_sample=shap_result["X_sample"],
+            model_name=config.MODEL_DISPLAY_NAMES.get(ml_name, ml_name),
+            save_path=config.figure_path(f"figure7_shap_{ml_name}"),
+        )
+        # Local explanation
+        plot_local_explanation(
+            shap_result=shap_result,
+            model_name=config.MODEL_DISPLAY_NAMES.get(ml_name, ml_name),
+            save_path=config.figure_path(f"figure9_local_{ml_name}"),
+        )
+        # Dependence plots
+        top_feats = (
+            shap_result["feature_importance"]["feature"].head(5).tolist()
+        )
+        plot_shap_dependence_top5(
+            shap_values=shap_result["shap_values"],
+            X_sample=shap_result["X_sample"],
+            top_features=top_feats,
+            model_name=config.MODEL_DISPLAY_NAMES.get(ml_name, ml_name),
+            save_path=config.figure_path(f"figure7b_shap_dep_{ml_name}"),
+        )
+        # Regime analysis
+        regime_df = shap_by_regime(
+            shap_values=shap_result["shap_values"],
+            X_sample=shap_result["X_sample"],
+        )
+        regime_path = config.TABLES_DIR / f"shap_by_regime_{ml_name}.csv"
+        regime_df.to_csv(regime_path, index=False)
+        logger.info("SHAP by regime saved -> %s", regime_path)
+
+        # Full importance table
+        imp_path = config.TABLES_DIR / f"shap_importance_{ml_name}.csv"
+        shap_result["feature_importance"].to_csv(imp_path, index=False)
+
+        del ml_model
+        gc.collect()
+
+    # ── Signed IG for GRU ────────────────────────────────────────────────
+    try:
+        gru_model = _load_best_dl_model("gru")
+    except FileNotFoundError:
+        logger.warning("E8: GRU model not found — skipping IG analysis")
+        gru_model = None
+
+    ig_result_e8: Optional[dict] = None
+    if gru_model is not None:
+        lookback = config.DL_LOOKBACK
+        # Use training-fold mean as IG baseline
+        n_samp_ig = min(ig_cap, len(X_scaled_arr) - lookback)
+        X_seqs = _build_sequences_for_ig(X_scaled_arr, n_samples=n_samp_ig, lookback=lookback)
+
+        # Baseline = mean over training events (first 80%)
+        baseline_mean = X_scaled_arr[:n_train].mean(axis=0, keepdims=True)
+        baseline_seq  = np.tile(baseline_mean, (1, lookback, 1)).astype(np.float32)
+
+        ig_result_e8 = integrated_gradients_analysis(
+            model=gru_model,
+            X_sequences=X_seqs,
+            baseline=baseline_seq[0],
+            n_steps=config.IG_N_STEPS,
+        )
+
+        # Compute signed IG summary
+        signed = signed_ig_summary(ig_result_e8["attributions"])
+
+        # Save signed importance table
+        signed_path = config.TABLES_DIR / "ig_signed_importance_gru.csv"
+        signed["signed_feature_mean"].to_csv(signed_path, index=False)
+        logger.info("Signed IG feature importance saved -> %s", signed_path)
+
+        # Plot IG summary with temporal
+        plot_ig_summary(
+            ig_result=ig_result_e8,
+            model_name="GRU",
+            save_path=config.figure_path("figure8_ig_summary_gru"),
+        )
+        # Plot timestep heatmap
+        plot_ig_heatmap(
+            attributions=ig_result_e8["attributions"],
+            model_name="GRU",
+            save_path=config.figure_path("figure8_ig_heatmap_gru"),
+        )
+
+        del gru_model, X_seqs
+        gc.collect()
+
+    # ── Spearman SHAP vs IG ──────────────────────────────────────────────
+    if "lgbm" in shap_results and ig_result_e8 is not None:
+        spearman = spearman_shap_ig(
+            shap_fi=shap_results["lgbm"]["feature_importance"],
+            ig_fi=ig_result_e8["feature_importance"],
+        )
+        spearman_path = config.TABLES_DIR / "e8_shap_ig_spearman.csv"
+        pd.DataFrame([spearman]).to_csv(spearman_path, index=False)
+        logger.info("Spearman SHAP/IG: rho=%.4f  p=%.4f -> %s",
+                    spearman["rho"], spearman["p_value"], spearman_path)
+
+        # Table 6 (SHAP vs IG ranking comparison)
+        table6 = compare_feature_rankings(
+            ml_importance=shap_results["lgbm"]["feature_importance"],
+            dl_importance=ig_result_e8["feature_importance"],
+            top_k=5,
+        )
+        table6_path = config.TABLES_DIR / "table6_feature_rankings.csv"
+        table6.to_csv(table6_path, index=False)
+        logger.info("Table 6 saved -> %s", table6_path)
+
+    logger.info("=== E8 analysis complete ===")
 
 
 # ======================================================================
@@ -924,11 +1402,11 @@ if __name__ == "__main__":
     import sys
     sys.path.insert(0, str(config.PROJECT_ROOT))
 
-    from src.utils import set_reproducibility, load_result
+    from src.utils import set_reproducibility
 
     set_reproducibility(config.RANDOM_SEED)
     logger.info(
-        "Phase 8: Interpretability | LIGHTWEIGHT_MODE=%s",
+        "Phase 8: Interpretability (E8) | LIGHTWEIGHT_MODE=%s",
         config.LIGHTWEIGHT_MODE,
     )
 
@@ -941,7 +1419,7 @@ if __name__ == "__main__":
         sys.exit(1)
 
     logger.info("Loading X_y_adaptive.parquet …")
-    data = load_result("X_y_adaptive")
+    data = pd.read_parquet(data_path)
     feature_cols = config.FEATURE_NAMES
     X_full = data[feature_cols]
     y_full = data["bin"]
@@ -951,3 +1429,4 @@ if __name__ == "__main__":
     gc.collect()
 
     run_interpretability_analysis(X_full, y_full, t1_full)
+    run_e8_analysis(X_full, y_full)

@@ -18,6 +18,9 @@ data/processed/
 # Submitted-v1 snapshot (read-only reference, 123 MB — do not commit)
 data/processed_submitted_v1/
 
+# documents
+doc
+
 # Logs (regenerable)
 logs/
 

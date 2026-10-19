@@ -63,8 +63,16 @@ from src.utils import setup_logging, set_reproducibility
 
 logger = setup_logging(__name__)
 
-PHASE_ORDER = ["pipeline", "features", "models_ml", "models_dl",
-               "evaluation", "robustness", "final"]
+PHASE_ORDER = [
+    "pipeline", "features", "models_ml", "models_dl",
+    "evaluation", "robustness",
+    "label_experiments",   # E1–E4
+    "walk_forward",        # E7
+    "interpretability",    # E8
+    "significance",        # E6
+    "market_transfer",     # E10
+    "final",
+]
 
 
 def _elapsed(t0: float) -> str:
@@ -146,6 +154,21 @@ def run_phase(name: str) -> None:
     elif name == "robustness":
         runpy.run_module("src.robustness", run_name="__main__", alter_sys=True)
 
+    elif name == "label_experiments":
+        runpy.run_module("src.label_experiments", run_name="__main__", alter_sys=True)
+
+    elif name == "walk_forward":
+        runpy.run_module("src.walk_forward", run_name="__main__", alter_sys=True)
+
+    elif name == "interpretability":
+        runpy.run_module("src.interpretability", run_name="__main__", alter_sys=True)
+
+    elif name == "significance":
+        runpy.run_module("src.significance", run_name="__main__", alter_sys=True)
+
+    elif name == "market_transfer":
+        runpy.run_module("src.market_transfer", run_name="__main__", alter_sys=True)
+
     elif name == "final":
         runpy.run_path(
             str(config.PROJECT_ROOT / "generate_remaining.py"),
@@ -168,7 +191,10 @@ def main() -> None:
         metavar="PHASE",
         choices=PHASE_ORDER,
         default=None,
-        help="Skip all phases before PHASE (resume from checkpoint)",
+        help=(
+            "Skip all phases before PHASE (resume from checkpoint). "
+            "Choices: " + ", ".join(PHASE_ORDER)
+        ),
     )
     args = parser.parse_args()
 

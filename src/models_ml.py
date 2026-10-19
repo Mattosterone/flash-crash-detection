@@ -37,6 +37,7 @@ import pandas as pd
 from lightgbm import LGBMClassifier
 from sklearn.base import clone
 from sklearn.ensemble import RandomForestClassifier
+from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import (
     average_precision_score,
     brier_score_loss,
@@ -87,11 +88,13 @@ def create_ml_models(class_ratio: float) -> dict[str, Any]:
 
     rf = RandomForestClassifier(**config.RF_PARAMS)
 
+    logreg = LogisticRegression(**config.LOGREG_PARAMS)
+
     logger.info(
-        "Created ML models | lgbm / xgboost / rf | initial class_ratio=%.3f",
+        "Created ML models | lgbm / xgboost / rf / logreg | initial class_ratio=%.3f",
         class_ratio,
     )
-    return {"lgbm": lgbm, "xgboost": xgb, "rf": rf}
+    return {"lgbm": lgbm, "xgboost": xgb, "rf": rf, "logreg": logreg}
 
 
 # ======================================================================
@@ -385,7 +388,7 @@ def train_evaluate_ml(
         all_predictions.append(fold_preds)
 
         trained_models.append(fold_model)
-        del X_tr, X_te, X_tr_sc, X_te_sc, proba_train, proba_test
+        del X_tr, X_te, X_tr_sc, X_te_sc, proba_test
         gc.collect()
 
     # ── Aggregate across folds ────────────────────────────────────────────
