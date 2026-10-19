@@ -237,32 +237,43 @@ def format_table4(
 
 def format_table5(
     purged_results: dict[str, dict],
-    standard_cv_results: dict[str, dict],
+    contiguous_cv_results: dict[str, dict],
+    shuffled_cv_results: Optional[dict[str, dict]] = None,
 ) -> pd.DataFrame:
-    """Format paper Table 5: purged-embargo CV vs standard KFold (RQ4).
+    """Format paper Table 5: purged-embargo CV vs leaky KFold variants (RQ4).
 
-    Leakage-inflation is the difference (standard_cv - purged) for each metric.
-    Higher standard_cv metrics confirm that standard CV inflates performance.
+    Leakage-inflation is the difference (leaky_cv - purged) for each metric.
+    Higher leaky CV metrics confirm that non-purged CV inflates performance.
 
     Parameters
     ----------
     purged_results : dict[str, dict]
         model_key -> result dict from PurgedEmbargoKFold evaluation.
-    standard_cv_results : dict[str, dict]
-        model_key -> result dict from standard (non-purged) KFold evaluation.
+    contiguous_cv_results : dict[str, dict]
+        model_key -> result dict from unpurged contiguous KFold evaluation.
+    shuffled_cv_results : dict[str, dict], optional
+        model_key -> result dict from shuffled StratifiedKFold evaluation.
 
     Returns
     -------
     pd.DataFrame
         Rows = (model, cv_type) combinations; columns = metric mean/std + inflation.
+        cv_type values: "purged_embargo", "unpurged_contiguous_kfold", "shuffled_kfold".
     """
     rows = []
-    all_keys = sorted(set(list(purged_results) + list(standard_cv_results)))
+    all_keys = sorted(set(list(purged_results) + list(contiguous_cv_results)))
+
+    cv_variants = [
+        ("purged_embargo", purged_results),
+        ("unpurged_contiguous_kfold", contiguous_cv_results),
+    ]
+    if shuffled_cv_results is not None:
+        all_keys = sorted(set(all_keys + list(shuffled_cv_results)))
+        cv_variants.append(("shuffled_kfold", shuffled_cv_results))
 
     for model_key in all_keys:
         display = config.MODEL_DISPLAY_NAMES.get(model_key, model_key)
-        for cv_type, results in [("purged_embargo", purged_results),
-                                   ("standard_kfold", standard_cv_results)]:
+        for cv_type, results in cv_variants:
             if model_key not in results:
                 continue
             m = results[model_key]["mean_metrics"]
@@ -275,7 +286,8 @@ def format_table5(
 
     df = pd.DataFrame(rows).set_index(["model", "cv_type"])
 
-    # Add inflation columns (standard_kfold - purged_embargo)
+    # Add inflation columns (leaky_cv - purged_embargo) for non-purged variants
+    leaky_cv_types = {"unpurged_contiguous_kfold", "shuffled_kfold"}
     for metric in config.EVAL_METRICS:
         col = f"{metric}_mean"
         inflation = []
@@ -283,12 +295,11 @@ def format_table5(
             model, cv = idx
             purged_val = df.loc[(model, "purged_embargo"), col] \
                 if (model, "purged_embargo") in df.index else np.nan
-            std_val = df.loc[(model, "standard_kfold"), col] \
-                if (model, "standard_kfold") in df.index else np.nan
-            if cv == "standard_kfold":
-                # positive = standard overstates performance vs purged
-                infl = round(float(std_val - purged_val), 4) \
-                    if not np.isnan(purged_val) else np.nan
+            leaky_val = df.loc[(model, cv), col] if cv in leaky_cv_types else np.nan
+            if cv in leaky_cv_types:
+                # positive = leaky CV overstates performance vs purged
+                infl = round(float(leaky_val - purged_val), 4) \
+                    if not (np.isnan(purged_val) or np.isnan(leaky_val)) else np.nan
             else:
                 infl = np.nan
             inflation.append(infl)
@@ -301,7 +312,7 @@ def format_table5(
 # STANDARD KFOLD CV PIPELINE (for leakage experiment)
 # ======================================================================
 
-def _train_evaluate_ml_standard_kfold(
+def _train_evaluate_ml_contiguous_kfold(
     X: pd.DataFrame,
     y: pd.Series,
     weights: pd.Series,
@@ -309,7 +320,7 @@ def _train_evaluate_ml_standard_kfold(
     model: Any,
     n_splits: int = config.CV_N_SPLITS,
 ) -> dict[str, Any]:
-    """Train/evaluate one ML model using standard time-ordered KFold (no purge).
+    """Train/evaluate one ML model using unpurged contiguous KFold (no purge/embargo, temporal order preserved).
 
     This is intentionally LEAKY — used ONLY to quantify leakage inflation
     for RQ4 (Table 5). The fold split preserves temporal order but does NOT
@@ -400,7 +411,7 @@ def _train_evaluate_ml_standard_kfold(
         fold_metrics.append(metrics)
 
         logger.info(
-            "[std_kfold/%s] Fold %d | ROC-AUC=%.4f  PR-AUC=%.4f  F1=%.4f",
+            "[unpurged_contiguous_kfold/%s] Fold %d | ROC-AUC=%.4f  PR-AUC=%.4f  F1=%.4f",
             model_name, fold_num,
             metrics["roc_auc"], metrics["pr_auc"], metrics["f1"],
         )
@@ -416,7 +427,105 @@ def _train_evaluate_ml_standard_kfold(
     mean_metrics["mean_infer_time_s"]  = float(np.mean(infer_times))
 
     logger.info(
-        "[std_kfold/%s] MEAN | ROC-AUC=%.4f±%.4f  PR-AUC=%.4f±%.4f",
+        "[unpurged_contiguous_kfold/%s] MEAN | ROC-AUC=%.4f±%.4f  PR-AUC=%.4f±%.4f",
+        model_name,
+        mean_metrics["roc_auc"], std_metrics["roc_auc"],
+        mean_metrics["pr_auc"],  std_metrics["pr_auc"],
+    )
+
+    return {
+        "fold_metrics":  fold_metrics,
+        "mean_metrics":  mean_metrics,
+        "std_metrics":   std_metrics,
+        "model_name":    model_name,
+    }
+
+
+def _train_evaluate_ml_shuffled_kfold(
+    X: pd.DataFrame,
+    y: pd.Series,
+    weights: pd.Series,
+    model_name: str,
+    model: Any,
+    n_splits: int = config.CV_N_SPLITS,
+) -> dict[str, Any]:
+    """Train/evaluate one ML model using shuffled StratifiedKFold (maximally leaky).
+
+    Used ONLY to quantify leakage inflation for RQ4 (Table 5). Shuffled splits
+    completely disregard temporal order, providing an upper-bound leakage estimate.
+
+    Parameters
+    ----------
+    Same as _train_evaluate_ml_contiguous_kfold.
+
+    Returns
+    -------
+    dict with keys: fold_metrics, mean_metrics, std_metrics, model_name.
+    """
+    X_arr = X.values.astype(np.float32)
+    y_arr = y.values
+    w_arr = weights.values
+
+    skf = StratifiedKFold(n_splits=n_splits, shuffle=True,
+                          random_state=config.RANDOM_SEED)
+
+    fold_metrics: list[dict] = []
+    train_times: list[float] = []
+    infer_times: list[float] = []
+
+    for fold_num, (train_idx, test_idx) in enumerate(skf.split(X_arr, y_arr), start=1):
+        X_tr, X_te = X_arr[train_idx], X_arr[test_idx]
+        y_tr, y_te = y_arr[train_idx], y_arr[test_idx]
+        w_tr = w_arr[train_idx]
+
+        scaler = StandardScaler()
+        X_tr_sc = scaler.fit_transform(X_tr)
+        X_te_sc = scaler.transform(X_te)
+
+        n_pos = int((y_tr == 1).sum())
+        n_neg = int((y_tr == 0).sum())
+        fold_ratio = n_neg / n_pos if n_pos > 0 else 1.0
+
+        fold_model = clone(model)
+        if model_name == "xgboost":
+            fold_model.set_params(scale_pos_weight=fold_ratio)
+
+        t_start = time.perf_counter()
+        fold_model.fit(X_tr_sc, y_tr, sample_weight=w_tr)
+        train_time = time.perf_counter() - t_start
+        train_times.append(train_time)
+
+        proba_train = fold_model.predict_proba(X_tr_sc)[:, 1]
+        opt_threshold = optimize_threshold(y_tr, proba_train)
+
+        t_infer = time.perf_counter()
+        proba_test = fold_model.predict_proba(X_te_sc)[:, 1]
+        infer_time = time.perf_counter() - t_infer
+        infer_times.append(infer_time)
+
+        pred_test = (proba_test >= opt_threshold).astype(int)
+        metrics = compute_all_metrics(y_te, proba_test, pred_test)
+        metrics["threshold"] = opt_threshold
+        metrics["fold"] = fold_num
+        fold_metrics.append(metrics)
+
+        logger.info(
+            "[shuffled_kfold/%s] Fold %d | ROC-AUC=%.4f  PR-AUC=%.4f",
+            model_name, fold_num, metrics["roc_auc"], metrics["pr_auc"],
+        )
+
+        del X_tr, X_te, X_tr_sc, X_te_sc, proba_train, proba_test
+        gc.collect()
+
+    metric_keys = list(config.EVAL_METRICS)
+    mean_metrics = {k: float(np.mean([fm[k] for fm in fold_metrics])) for k in metric_keys}
+    std_metrics  = {k: float(np.std([fm[k] for fm in fold_metrics], ddof=1)) for k in metric_keys}
+    mean_metrics["mean_train_time_s"]  = float(np.mean(train_times))
+    mean_metrics["total_train_time_s"] = float(np.sum(train_times))
+    mean_metrics["mean_infer_time_s"]  = float(np.mean(infer_times))
+
+    logger.info(
+        "[shuffled_kfold/%s] MEAN | ROC-AUC=%.4f±%.4f  PR-AUC=%.4f±%.4f",
         model_name,
         mean_metrics["roc_auc"], std_metrics["roc_auc"],
         mean_metrics["pr_auc"],  std_metrics["pr_auc"],
@@ -577,7 +686,7 @@ def run_leakage_comparison(
         model_subset = ["lgbm", "xgboost", "rf"]
 
     logger.info("=" * 60)
-    logger.info("RQ4: Leakage comparison — retraining with STANDARD KFold")
+    logger.info("RQ4: Leakage comparison — contiguous KFold + shuffled KFold")
     logger.info("=" * 60)
 
     n_pos = int((y == 1).sum())
@@ -585,13 +694,14 @@ def run_leakage_comparison(
     global_ratio = n_neg / n_pos if n_pos > 0 else 1.0
 
     models = create_ml_models(global_ratio)
-    standard_kfold_results: dict[str, dict] = {}
+    contiguous_results: dict[str, dict] = {}
+    shuffled_results: dict[str, dict] = {}
 
     for name in model_subset:
         if name not in models:
             continue
-        logger.info("Training %s with STANDARD KFold (no purge, no embargo)", name)
-        result = _train_evaluate_ml_standard_kfold(
+        logger.info("Training %s with CONTIGUOUS KFold (no purge, no embargo)", name)
+        result = _train_evaluate_ml_contiguous_kfold(
             X=X,
             y=y,
             weights=weights,
@@ -599,17 +709,29 @@ def run_leakage_comparison(
             model=models[name],
             n_splits=config.CV_N_SPLITS,
         )
-        standard_kfold_results[name] = result
+        contiguous_results[name] = result
+        gc.collect()
+
+        logger.info("Training %s with SHUFFLED StratifiedKFold (maximally leaky)", name)
+        result_shuf = _train_evaluate_ml_shuffled_kfold(
+            X=X,
+            y=y,
+            weights=weights,
+            model_name=name,
+            model=models[name],
+            n_splits=config.CV_N_SPLITS,
+        )
+        shuffled_results[name] = result_shuf
         gc.collect()
 
     # ── Format Table 5 ────────────────────────────────────────────────────
-    table5 = format_table5(purged_ml_results, standard_kfold_results)
+    table5 = format_table5(purged_ml_results, contiguous_results, shuffled_results)
     out_path = config.TABLES_DIR / "table5_leakage_comparison.csv"
     table5.to_csv(out_path)
     logger.info("Table 5 saved -> %s", out_path)
 
     # ── Figure 6: leakage inflation visualization ─────────────────────────
-    fig6_path = _plot_leakage_inflation(purged_ml_results, standard_kfold_results)
+    fig6_path = _plot_leakage_inflation(purged_ml_results, contiguous_results)
 
     return table5, fig6_path
 
@@ -800,7 +922,7 @@ def _plot_leakage_inflation(
         ax.axvline(0, color="black", linewidth=0.8, linestyle="--", alpha=0.6)
         ax.set_yticks(y_pos)
         ax.set_yticklabels(names, fontsize=config.FIGURE_TICK_SIZE)
-        ax.set_xlabel("Standard KFold − Purged-Embargo CV",
+        ax.set_xlabel("Leaky CV variant − Purged-Embargo CV",
                       fontsize=config.FIGURE_LABEL_SIZE)
         ax.set_title(mlabel, fontsize=config.FIGURE_LABEL_SIZE, fontweight="bold")
         ax.tick_params(axis="x", labelsize=config.FIGURE_TICK_SIZE)
@@ -1099,11 +1221,11 @@ if __name__ == "__main__":
         if mname not in adaptive_ml_results:
             continue
         purged_pr = adaptive_ml_results[mname]["mean_metrics"].get("pr_auc", 0)
-        std_cv_row = table5.xs("standard_kfold", level="cv_type") \
-            if "standard_kfold" in table5.index.get_level_values("cv_type") else None
+        cont_cv_row = table5.xs("unpurged_contiguous_kfold", level="cv_type") \
+            if "unpurged_contiguous_kfold" in table5.index.get_level_values("cv_type") else None
         disp = config.MODEL_DISPLAY_NAMES.get(mname, mname)
-        if std_cv_row is not None and disp in std_cv_row.index:
-            std_pr = std_cv_row.loc[disp, "pr_auc_mean"]
-            direction = "EXPECTED (leakage confirmed)" if std_pr > purged_pr \
-                else "WARNING: standard CV WORSE than purged — check folds"
-            print(f"  {disp}: purged={purged_pr:.4f}  std_kfold={std_pr:.4f}  {direction}")
+        if cont_cv_row is not None and disp in cont_cv_row.index:
+            cont_pr = cont_cv_row.loc[disp, "pr_auc_mean"]
+            direction = "EXPECTED (leakage confirmed)" if cont_pr > purged_pr \
+                else "WARNING: contiguous CV WORSE than purged — check folds"
+            print(f"  {disp}: purged={purged_pr:.4f}  contiguous_kfold={cont_pr:.4f}  {direction}")

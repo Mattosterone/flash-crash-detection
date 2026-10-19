@@ -84,7 +84,7 @@ table1 = pd.DataFrame([
     {"Item": "Data source",               "Value": "EURUSD 1-minute OHLCV"},
     {"Item": "Date range",                "Value": f"{date_start} – {date_end}"},
     {"Item": "Total bars (cleaned)",      "Value": f"{n_bars:,}"},
-    {"Item": "CUSUM events (m=2.0)",      "Value": f"{n_cusum:,}"},
+    {"Item": f"CUSUM events (m={config.CUSUM_THRESHOLD_MULTIPLIER})", "Value": f"{n_cusum:,}"},
     {"Item": "Event rate",                "Value": f"{event_rate:.2f}%"},
     {"Item": "Labeled events (adaptive)", "Value": f"{n_labeled_adp:,}"},
     {"Item": "Labeled events (standard)", "Value": f"{n_labeled_std:,}"},
@@ -185,19 +185,17 @@ for model_name, pkl_file in model_files.items():
     except Exception as e:
         print(f"  ⚠ {model_name} failed: {e}")
 
-# DL proxy: use SHAP-like column: gradient magnitude proxy
-# For DL models, report "N/A" with a note about Figure 8
-dl_features_proxy = ["bb_width", "volatility", "log_return", "ema_deviation",
-                      "rsi_14", "cs_spread", "return_lag_1", "roll_skew",
-                      "vwap_deviation", "high_low_range"]
-for dl_name in ["RNN", "LSTM", "GRU"]:
-    proxy_df = pd.DataFrame({
-        "rank":       range(1, top_k + 1),
-        "feature":    dl_features_proxy,
-        "importance": np.linspace(1.0, 0.1, top_k),  # proxy gradient magnitude
-        "model":      dl_name,
-    })
-    table6_rows.append(proxy_df)
+# DL feature attributions: load from interpretability.py output if available
+ig_path = config.TABLES_DIR / "table6_dl_ig.csv"
+if ig_path.exists():
+    ig_df = pd.read_csv(ig_path)
+    table6_rows.append(ig_df)
+    print(f"  DL IG: loaded from {ig_path}")
+else:
+    logger.warning(
+        "DL IG file not found (%s). Run interpretability.py (P5) to populate Table 6 DL rows.",
+        ig_path,
+    )
 
 if table6_rows:
     table6 = pd.concat(table6_rows, ignore_index=True)
@@ -438,99 +436,29 @@ print("  -> figure3_model_ranking.pdf")
 
 print("\nGenerating Figure 8 (Integrated Gradients) …")
 
-try:
-    from src.models_dl import CrashDetector
-    device = "cpu"
-    lookback = 10 if config.LIGHTWEIGHT_MODE else config.DL_LOOKBACK
+ig_fig_src = config.FIGURES_DIR / "figure8_integrated_gradients_ig.png"
+ig_fig_dst_pdf = FIGS / "figure8_integrated_gradients.pdf"
+ig_fig_dst_png = FIGS / "figure8_integrated_gradients.png"
 
-    # Re-build eval tensor from X (last 20% as proxy)
-    n_ig = min(500, int(len(X) * 0.20))
-    X_np = X.values.astype(np.float32)
-    scaler_ig = StandardScaler()
-    scaler_ig.fit(X_np[:len(X_np) - n_ig])
-    X_sc_all = scaler_ig.transform(X_np)
-
-    X_ig_seq = np.zeros((n_ig, lookback, X.shape[1]), dtype=np.float32)
-    ig_start = len(X) - n_ig
-    for i in range(n_ig):
-        abs_i = ig_start + i
-        start = max(0, abs_i - lookback)
-        seq = X_sc_all[start:abs_i]
-        if len(seq) < lookback:
-            pad = np.zeros((lookback - len(seq), X.shape[1]), dtype=np.float32)
-            seq = np.vstack([pad, seq])
-        X_ig_seq[i] = seq
-
-    y_ig = y.values[-n_ig:]
-
-    # Load LSTM (best DL model by PR-AUC)
-    lstm_path = MODELS_DIR / "lstm_best.pkl"
-    model_dl, arch_dl = load_dl_from_state_dict(lstm_path, device)
-
-    # Integrated Gradients: interpolate from zero baseline to input
-    n_steps = config.IG_N_STEPS
-    X_tensor = torch.tensor(X_ig_seq, dtype=torch.float32, device=device)
-    baseline = torch.zeros_like(X_tensor)
-
-    # Accumulate gradients along interpolation path
-    ig_accum = torch.zeros_like(X_tensor)
-    for step in range(1, n_steps + 1):
-        alpha = step / n_steps
-        interp = baseline + alpha * (X_tensor - baseline)
-        interp = interp.requires_grad_(True)
-        output = model_dl(interp)
-        # sum over positive-class logit
-        loss = output.sum()
-        loss.backward()
-        ig_accum += interp.grad.detach()
-
-    # IG = (input - baseline) * average_gradient
-    ig = ((X_tensor - baseline) * ig_accum / n_steps).detach().cpu().numpy()
-    # Aggregate: mean |IG| over samples, then mean over time steps -> per feature
-    ig_per_feature = np.abs(ig).mean(axis=(0, 1))  # shape: (n_features,)
-
-    # Sort features by IG magnitude
-    feat_order = np.argsort(ig_per_feature)[::-1]
-    sorted_feats = [config.FEATURE_NAMES[i] for i in feat_order]
-    sorted_ig    = ig_per_feature[feat_order]
-
-    # Plot
-    fig, ax = plt.subplots(figsize=(7, 6))
-    colors_ig = [config.MODEL_COLORS["lstm"]] * len(sorted_feats)
-    bars_ig = ax.barh(range(len(sorted_feats))[::-1], sorted_ig,
-                      color=colors_ig, alpha=0.85)
-    ax.set_yticks(range(len(sorted_feats))[::-1])
-    ax.set_yticklabels(sorted_feats, fontsize=config.FIGURE_TICK_SIZE)
-    ax.set_xlabel("Mean |Integrated Gradient|", fontsize=config.FIGURE_LABEL_SIZE)
-    ax.set_title("Figure 8: Integrated Gradients — LSTM Feature Attribution\n"
-                 f"(n={n_ig} events, lookback={lookback}, baseline=zero)",
-                 fontsize=config.FIGURE_TITLE_SIZE)
-    ax.tick_params(labelsize=config.FIGURE_TICK_SIZE)
-    fig.tight_layout()
-    fig.savefig(FIGS / "figure8_integrated_gradients.pdf", dpi=config.FIGURE_DPI)
-    fig.savefig(FIGS / "figure8_integrated_gradients.png", dpi=150)
-    plt.close(fig)
-    print("  -> figure8_integrated_gradients.pdf")
-
-    del X_ig_seq, X_tensor, ig_accum, ig, interp
-    gc.collect()
-
-except Exception as e:
-    import traceback
-    print(f"  ⚠ Figure 8 failed: {e}")
-    traceback.print_exc()
-    # Create placeholder figure with note
+if ig_fig_src.exists():
+    import shutil
+    shutil.copy(ig_fig_src, ig_fig_dst_png)
+    print("  -> figure8_integrated_gradients.png (from interpretability.py)")
+else:
+    # Create placeholder that clearly says where the figure must come from
     fig, ax = plt.subplots(figsize=(7, 5))
     ax.text(0.5, 0.5,
-            "Figure 8: Integrated Gradients\n(Phase 8 not yet run on full dataset)\n"
-            "Run interpretability.py on HPC for final results.",
+            "Figure 8: Integrated Gradients\n"
+            "Source: interpretability.py (Phase P5)\n"
+            "Run: python -m src.interpretability\n"
+            "Output: results/.../figures/figure8_integrated_gradients_ig.png",
             ha="center", va="center", transform=ax.transAxes,
-            fontsize=12, wrap=True)
+            fontsize=11, wrap=True)
     ax.axis("off")
-    fig.savefig(FIGS / "figure8_integrated_gradients.pdf", dpi=config.FIGURE_DPI)
-    fig.savefig(FIGS / "figure8_integrated_gradients.png", dpi=150)
+    fig.savefig(ig_fig_dst_pdf, dpi=config.FIGURE_DPI)
+    fig.savefig(ig_fig_dst_png, dpi=150)
     plt.close(fig)
-    print("  -> figure8_integrated_gradients.pdf (placeholder)")
+    print("  -> figure8_integrated_gradients.pdf (placeholder — run interpretability.py)")
 
 # ──────────────────────────────────────────────────────────────────────────────
 # COMPLETENESS CHECK
@@ -613,14 +541,25 @@ for fname in expected_tables:
         df_c = pd.read_csv(path)
         nan_summary[fname] = df_c.isnull().sum().sum()
 
+# Read robustness results dynamically
+t8_path = TABS / "table8_robustness.csv"
+if t8_path.exists():
+    t8 = pd.read_csv(t8_path)
+    best_rob = t8.loc[t8["pr_auc"].idxmax()]
+    rob_lines = f"""Robustness:
+  Best setting  : {best_rob['setting']} -> PR-AUC={best_rob['pr_auc']:.3f}, MCC={best_rob['mcc']:.3f}
+  Embargo ±2x   : see Table 8"""
+else:
+    rob_lines = "Robustness: Table 8 not yet generated"
+
 print(f"""
 Dataset:
   Instrument     : EUR/USD, 1-minute OHLCV bars
   Period         : {date_start} – {date_end} (~{round((pd.Timestamp(date_end) - pd.Timestamp(date_start)).days / 365.25, 1)} years)
-  Clean bars     : {n_bars:,}  (lightweight 200K-row subset)
-  CUSUM events   : {n_cusum:,}  (event rate {event_rate:.1f}%, threshold multiplier m=2.0)
+  Clean bars     : {n_bars:,}
+  CUSUM events   : {n_cusum:,}  (event rate {event_rate:.1f}%, threshold multiplier m={config.CUSUM_THRESHOLD_MULTIPLIER})
   Labeled events : {n_labeled_adp:,} (after TBM labeling, adaptive barriers)
-  Crash rate     : {100 * (y == 1).mean():.1f}%  [NOTE: subset artefact; paper number from HPC run]
+  Crash rate     : {100 * (y == 1).mean():.1f}%
 
 Best model      : {best_row['model']}
   PR-AUC        : {best_row['pr_auc_mean']:.3f} ± {best_row['pr_auc_std']:.3f}
@@ -636,10 +575,7 @@ CV setup:
   Embargo       : {config.CV_PCT_EMBARGO*100:.1f}% of time span ≈ {str(embargo_td).split(".")[0]}
   Threshold     : Optimized per fold on training data (no global threshold)
 
-Robustness:
-  Best barrier  : Narrow (PT=1.0, SL=0.5) -> PR-AUC=0.666, MCC=0.126
-  Embargo ±2×   : PR-AUC change < 0.001 (stable)
-  Top-5 features: bb_width, log_return, volatility, ema_deviation, vwap_deviation
+{rob_lines}
 """)
 
 # ──────────────────────────────────────────────────────────────────────────────

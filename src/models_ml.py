@@ -130,6 +130,54 @@ def _optimize_threshold(
     return float(best_thresh)
 
 
+def _inner_oof_threshold(
+    model: Any,
+    model_name: str,
+    X_tr_sc: np.ndarray,
+    y_tr: np.ndarray,
+    t1_train: pd.Series,
+    fold_ratio: float,
+) -> tuple[float, np.ndarray, np.ndarray]:
+    """Get OOF probabilities from 3-fold inner PurgedEmbargoKFold, then find best threshold.
+
+    Returns (opt_threshold, oof_proba, oof_y).
+    oof_proba and oof_y are pooled across inner folds (may be shorter than y_tr
+    if inner CV drops some events).
+    """
+    idx = t1_train.index
+    X_tmp = pd.DataFrame(X_tr_sc, index=idx)
+    inner_cv = PurgedEmbargoKFold(
+        n_splits=3,
+        t1=t1_train,
+        embargo_pct=config.CV_PCT_EMBARGO,
+    )
+    oof_probas: list[np.ndarray] = []
+    oof_labels: list[np.ndarray] = []
+    for inner_tr_idx, inner_te_idx in inner_cv.split(X_tmp):
+        Xi_tr = X_tr_sc[inner_tr_idx]
+        Xi_te = X_tr_sc[inner_te_idx]
+        yi_tr = y_tr[inner_tr_idx]
+        yi_te = y_tr[inner_te_idx]
+        if len(np.unique(yi_tr)) < 2:
+            continue
+        inner_model = clone(model)
+        if model_name == "xgboost":
+            n_pos_i = int((yi_tr == 1).sum())
+            n_neg_i = int((yi_tr == 0).sum())
+            inner_model.set_params(scale_pos_weight=n_neg_i / n_pos_i if n_pos_i > 0 else fold_ratio)
+        inner_model.fit(Xi_tr, yi_tr)
+        oof_probas.append(inner_model.predict_proba(Xi_te)[:, 1])
+        oof_labels.append(yi_te)
+    if not oof_probas:
+        # fallback: use in-sample (degenerate inner fold — should not happen)
+        logger.warning("[%s] Inner OOF empty — falling back to in-sample threshold", model_name)
+        proba_is = model.predict_proba(X_tr_sc)[:, 1]
+        return _optimize_threshold(y_tr, proba_is), proba_is, y_tr
+    oof_p = np.concatenate(oof_probas)
+    oof_y = np.concatenate(oof_labels)
+    return _optimize_threshold(oof_y, oof_p), oof_p, oof_y
+
+
 def _compute_metrics(
     y_true: np.ndarray,
     y_pred: np.ndarray,
@@ -176,6 +224,7 @@ def train_evaluate_ml(
     model: Any,
     cv: PurgedEmbargoKFold,
     tune: bool = False,
+    label_variant: str = "A1",
 ) -> dict[str, Any]:
     """Train and evaluate one ML model under Purged-Embargo CV.
 
@@ -287,11 +336,18 @@ def train_evaluate_ml(
         train_time = time.perf_counter() - t_start
         train_times.append(train_time)
 
-        # ── Leakage Rule 2: threshold optimised on TRAIN fold only ────────
-        proba_train = fold_model.predict_proba(X_tr_sc)[:, 1]
-        opt_threshold = _optimize_threshold(y_tr, proba_train)
+        # ── Leakage Rule 2: threshold optimised on inner-OOF, not in-sample ─
+        opt_threshold, _oof_p, _oof_y = _inner_oof_threshold(
+            model=fold_model,
+            model_name=model_name,
+            X_tr_sc=X_tr_sc,
+            y_tr=y_tr,
+            t1_train=t1.iloc[train_idx],
+            fold_ratio=fold_ratio,
+        )
         logger.debug(
-            "[%s] Fold %d opt_threshold=%.4f", model_name, fold_num, opt_threshold,
+            "[%s] Fold %d opt_threshold=%.4f (inner-OOF, n_oof=%d)",
+            model_name, fold_num, opt_threshold, len(_oof_p),
         )
 
         # ── Inference on TEST fold ────────────────────────────────────────
@@ -355,6 +411,20 @@ def train_evaluate_ml(
     )
 
     predictions_df = pd.concat(all_predictions).sort_index()
+
+    # ── Save OOF parquet ─────────────────────────────────────────────────
+    oof_df = predictions_df.copy()
+    oof_df.index.name = "event_time"
+    oof_df = oof_df.rename(columns={"label": "y"})
+    oof_df["model"] = model_name
+    oof_df["label_variant"] = label_variant
+    oof_df["run_mode"] = config.RUN_MODE
+    # keep only the required columns
+    oof_cols = ["fold", "y", "proba", "threshold", "model", "label_variant", "run_mode"]
+    oof_df = oof_df[oof_cols]
+    oof_path = config.OOF_DIR / f"oof_{model_name}_{label_variant}.parquet"
+    oof_df.to_parquet(oof_path)
+    logger.info("OOF predictions saved -> %s  (n=%d)", oof_path, len(oof_df))
 
     return {
         "fold_metrics":    fold_metrics,
@@ -441,6 +511,7 @@ def run_all_ml_models(
     t1: pd.Series,
     weights: pd.Series,
     tune: bool = True,
+    label_variant: str = "A1",
 ) -> pd.DataFrame:
     """Train and evaluate LightGBM, XGBoost, and Random Forest.
 
@@ -499,6 +570,7 @@ def run_all_ml_models(
             model=model_instance,
             cv=outer_cv,
             tune=tune,
+            label_variant=label_variant,
         )
         all_results[name] = result
 

@@ -64,8 +64,8 @@ from src.utils import setup_logging
 
 logger = setup_logging(__name__)
 
-# Number of CV folds for robustness checks (3 for speed; noted in paper)
-_ROBUST_CV_SPLITS: int = 3
+# Number of CV folds for robustness checks (5, consistent with main experiments)
+_ROBUST_CV_SPLITS: int = 5
 
 
 # ======================================================================
@@ -81,6 +81,7 @@ ROBUSTNESS_SETTINGS: list[dict] = [
         "embargo_pct": config.CV_PCT_EMBARGO,  # 0.01
         "feature_subset": "all",
         "relabel": False,   # use pre-computed adaptive labels
+        "label_variant": "A1",
     },
     {
         "name": "Horizon 30min",
@@ -90,6 +91,7 @@ ROBUSTNESS_SETTINGS: list[dict] = [
         "embargo_pct": config.CV_PCT_EMBARGO,
         "feature_subset": "all",
         "relabel": True,
+        "label_variant": "A0",
     },
     {
         "name": "Horizon 120min",
@@ -99,6 +101,7 @@ ROBUSTNESS_SETTINGS: list[dict] = [
         "embargo_pct": config.CV_PCT_EMBARGO,
         "feature_subset": "all",
         "relabel": True,
+        "label_variant": "A0",
     },
     {
         "name": "Narrow Barriers",
@@ -108,6 +111,7 @@ ROBUSTNESS_SETTINGS: list[dict] = [
         "embargo_pct": config.CV_PCT_EMBARGO,
         "feature_subset": "all",
         "relabel": True,
+        "label_variant": "A0",
     },
     {
         "name": "Wide Barriers",
@@ -117,6 +121,7 @@ ROBUSTNESS_SETTINGS: list[dict] = [
         "embargo_pct": config.CV_PCT_EMBARGO,
         "feature_subset": "all",
         "relabel": True,
+        "label_variant": "A0",
     },
     {
         "name": "Top-5 Features",
@@ -126,6 +131,7 @@ ROBUSTNESS_SETTINGS: list[dict] = [
         "embargo_pct": config.CV_PCT_EMBARGO,
         "feature_subset": "top5",
         "relabel": False,
+        "label_variant": "A1",
     },
     {
         "name": "Embargo 0.5%",
@@ -135,6 +141,7 @@ ROBUSTNESS_SETTINGS: list[dict] = [
         "embargo_pct": 0.005,
         "feature_subset": "all",
         "relabel": False,
+        "label_variant": "A1",
     },
     {
         "name": "Embargo 2.0%",
@@ -144,6 +151,7 @@ ROBUSTNESS_SETTINGS: list[dict] = [
         "embargo_pct": 0.02,
         "feature_subset": "all",
         "relabel": False,
+        "label_variant": "A1",
     },
 ]
 
@@ -267,6 +275,7 @@ def _build_dataset_for_setting(
     tuple (X, y, t1, weights) ready for CV training.
     """
     if setting["relabel"]:
+        logger.info("[%s] label_variant=%s", setting["name"], setting.get("label_variant", "A1"))
         # Compute volatility from df_clean (same EWM as Phase 2)
         volatility = (
             df_clean["log_return"]
@@ -332,7 +341,7 @@ def _train_rf_cv(
     weights: pd.Series,
     embargo_pct: float,
     n_splits: int = _ROBUST_CV_SPLITS,
-) -> dict[str, float]:
+) -> tuple[dict[str, float], pd.DataFrame]:
     """Train Random Forest with PurgedEmbargoKFold, return mean metrics.
 
     Uses default RF params from config (no nested hyperparameter tuning).
@@ -365,6 +374,7 @@ def _train_rf_cv(
     fold_metrics: list[dict] = []
     train_times: list[float] = []
     infer_times: list[float] = []
+    oof_rows: list[pd.DataFrame] = []
 
     for fold_num, (train_idx, test_idx) in enumerate(cv.split(X), start=1):
         X_tr, X_te = X_arr[train_idx], X_arr[test_idx]
@@ -400,6 +410,16 @@ def _train_rf_cv(
         m["fold"] = fold_num
         fold_metrics.append(m)
 
+        # Collect OOF predictions
+        test_index = X.index[test_idx]
+        fold_oof = pd.DataFrame({
+            "fold": fold_num,
+            "y": y_te,
+            "proba": proba_te,
+            "threshold": threshold,
+        }, index=test_index)
+        oof_rows.append(fold_oof)
+
         logger.debug(
             "Fold %d | PR-AUC=%.4f  Recall=%.4f  MCC=%.4f  train=%.1fs",
             fold_num, m["pr_auc"], m["recall"], m["mcc"],
@@ -411,13 +431,15 @@ def _train_rf_cv(
 
     if not fold_metrics:
         logger.error("All folds skipped — returning zeros.")
-        return {k: 0.0 for k in config.EVAL_METRICS + ["mean_train_time_s", "mean_infer_time_s"]}
+        empty_oof = pd.DataFrame(columns=["fold", "y", "proba", "threshold"])
+        return {k: 0.0 for k in config.EVAL_METRICS + ["mean_train_time_s", "mean_infer_time_s"]}, empty_oof
 
     metric_keys = config.EVAL_METRICS
     result = {k: float(np.mean([fm[k] for fm in fold_metrics])) for k in metric_keys}
     result["mean_train_time_s"] = float(np.mean(train_times))
     result["mean_infer_time_s"] = float(np.mean(infer_times))
-    return result
+    oof_df = pd.concat(oof_rows).sort_index() if oof_rows else pd.DataFrame(columns=["fold", "y", "proba", "threshold"])
+    return result, oof_df
 
 
 # ======================================================================
@@ -490,7 +512,7 @@ def compile_table7_computational(
             "mean_train_time_s": row["mean_train_time_s"],
             "total_train_time_s": row["total_train_time_s"],
             "mean_infer_time_s": row["mean_infer_time_s"],
-            "notes":             "5-fold purged CV (lightweight)",
+            "notes":             "5-fold purged CV",
         })
 
     # ── DL timing ────────────────────────────────────────────────────────
@@ -514,7 +536,7 @@ def compile_table7_computational(
                 "mean_train_time_s": row["mean_train_time_s"],
                 "total_train_time_s": row["total_train_time_s"],
                 "mean_infer_time_s": row["mean_infer_time_s"],
-                "notes":             f"5-fold purged CV (lightweight, lookback={effective_lookback})",
+                "notes":             f"5-fold purged CV (lookback={effective_lookback})",
             })
     else:
         logger.warning(
@@ -581,7 +603,7 @@ def run_all_robustness_checks(
 
     For each setting:
       1. Build dataset (relabel if needed, subset features if needed).
-      2. Train RF with _ROBUST_CV_SPLITS-fold PurgedEmbargoKFold.
+      2. Train RF with 5-fold PurgedEmbargoKFold.
       3. Collect mean recall, PR-AUC, MCC.
 
     Parameters
@@ -651,7 +673,7 @@ def run_all_robustness_checks(
         )
 
         # Train & evaluate
-        metrics = _train_rf_cv(
+        metrics, oof_df = _train_rf_cv(
             X=X,
             y=y,
             t1=t1,
@@ -659,6 +681,15 @@ def run_all_robustness_checks(
             embargo_pct=setting["embargo_pct"],
             n_splits=_ROBUST_CV_SPLITS,
         )
+
+        # Save OOF parquet
+        oof_df.index.name = "event_time"
+        oof_df["model"] = "rf"
+        oof_df["label_variant"] = setting.get("label_variant", "A1")
+        oof_df["run_mode"] = config.RUN_MODE
+        oof_path = config.OOF_DIR / f"oof_robustness_{setting['name'].lower().replace(' ', '_')}.parquet"
+        oof_df.to_parquet(oof_path)
+        logger.info("OOF saved for setting '%s' -> %s", setting["name"], oof_path)
 
         row = {
             "setting":        setting["name"],
@@ -859,7 +890,7 @@ def run_robustness_phase(
 
     # Print Table 8
     print("\n" + "=" * 70)
-    print("TABLE 8 — ROBUSTNESS CHECKS (Random Forest, 3-fold purged CV)")
+    print("TABLE 8 — ROBUSTNESS CHECKS (Random Forest, 5-fold purged CV)")
     print("=" * 70)
     display_cols = ["setting", "n_events", "crash_rate", "horizon_bars",
                     "pt_multiplier", "sl_multiplier", "embargo_pct",

@@ -530,6 +530,7 @@ def train_evaluate_dl(
     model_cfg: dict[str, Any],
     cv: PurgedEmbargoKFold,
     device: Optional[torch.device] = None,
+    label_variant: str = "A1",
 ) -> dict[str, Any]:
     """Train and evaluate one DL model under Purged-Embargo CV.
 
@@ -656,10 +657,23 @@ def train_evaluate_dl(
         va_valid = np.arange(ctx_len, len(X_va_ctx))
         val_ds = SequenceDataset(X_va_ctx, y_va_ctx, va_valid, lookback)
 
-        # Test: prepend last (lookback-1) full-training events as context
+        # Test: prepend (lookback-1) events immediately before test_idx[0]
+        # from the FULL feature matrix (not filtered training events).
+        # This avoids skipping purged/embargoed events between train end and
+        # test start, giving the first test sequence proper temporal context.
         if ctx_len > 0:
-            X_te_ctx = np.concatenate([X_tr_sc[-ctx_len:], X_te_sc])
-            y_te_ctx = np.concatenate([y_tr[-ctx_len:], y_te])
+            ctx_global_start = max(0, int(test_idx[0]) - ctx_len)
+            X_ctx_raw = X_arr[ctx_global_start : int(test_idx[0])]
+            # Scale with training scaler (features only — no leakage)
+            X_ctx_sc = scaler.transform(X_ctx_raw).astype(np.float32)
+            if len(X_ctx_sc) < ctx_len:
+                pad = np.zeros(
+                    (ctx_len - len(X_ctx_sc), X_arr.shape[1]), dtype=np.float32
+                )
+                X_ctx_sc = np.vstack([pad, X_ctx_sc])
+            X_te_ctx = np.concatenate([X_ctx_sc, X_te_sc])
+            # Labels for context events are unused (valid_indices skips them)
+            y_te_ctx = np.concatenate([np.zeros(ctx_len, dtype=np.float32), y_te])
         else:
             X_te_ctx = X_te_sc
             y_te_ctx = y_te
@@ -721,13 +735,14 @@ def train_evaluate_dl(
         train_time = time.perf_counter() - t_start
         train_times.append(train_time)
 
-        # ── Leakage Rule 2: threshold optimised on TRAIN portion only ────
-        proba_train, y_train_true = _predict_loader(
-            trained_model, train_loader, device
+        # ── Leakage Rule 2: threshold from validation split predictions ──
+        proba_val, y_val_true = _predict_loader(
+            trained_model, val_loader, device
         )
-        opt_threshold = _optimize_threshold(y_train_true, proba_train)
+        opt_threshold = _optimize_threshold(y_val_true, proba_val)
         logger.debug(
-            "[%s] Fold %d opt_threshold=%.4f", model_name, fold_num, opt_threshold,
+            "[%s] Fold %d opt_threshold=%.4f (val split, n_val=%d)",
+            model_name, fold_num, opt_threshold, len(proba_val),
         )
 
         # ── Inference on TEST fold ────────────────────────────────────────
@@ -778,7 +793,7 @@ def train_evaluate_dl(
              train_ds, val_ds, test_ds,
              X_tr, X_te, X_tr_sc, X_te_sc,
              X_tr_only, X_va, X_va_ctx, X_te_ctx,
-             proba_train, proba_test)
+             proba_val, proba_test)
         gc.collect()
         if str(device) == "mps":
             torch.mps.empty_cache()
@@ -815,6 +830,19 @@ def train_evaluate_dl(
 
     predictions_df = pd.concat(all_predictions).sort_index()
 
+    # ── Save OOF parquet ─────────────────────────────────────────────────
+    oof_df = predictions_df.copy()
+    oof_df.index.name = "event_time"
+    oof_df = oof_df.rename(columns={"label": "y"})
+    oof_df["model"] = model_name
+    oof_df["label_variant"] = label_variant
+    oof_df["run_mode"] = config.RUN_MODE
+    oof_cols = ["fold", "y", "proba", "threshold", "model", "label_variant", "run_mode"]
+    oof_df = oof_df[oof_cols]
+    oof_path = config.OOF_DIR / f"oof_{model_name}_{label_variant}.parquet"
+    oof_df.to_parquet(oof_path)
+    logger.info("OOF predictions saved -> %s  (n=%d)", oof_path, len(oof_df))
+
     return {
         "fold_metrics":    fold_metrics,
         "mean_metrics":    mean_metrics,
@@ -837,6 +865,7 @@ def run_all_dl_models(
     t1: pd.Series,
     weights: pd.Series,
     device: Optional[torch.device] = None,
+    label_variant: str = "A1",
 ) -> pd.DataFrame:
     """Train and evaluate RNN, LSTM, and GRU under Purged-Embargo CV.
 
@@ -899,6 +928,7 @@ def run_all_dl_models(
             model_cfg=model_cfg,
             cv=outer_cv,
             device=device,
+            label_variant=label_variant,
         )
         all_results[name] = result
 
