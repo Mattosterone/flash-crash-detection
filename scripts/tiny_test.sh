@@ -136,8 +136,15 @@ for phase in "${PHASES[@]}"; do
     printf "${eth_disp}%-6s\n" "$( [ -n "$eth_tag" ] && echo " (${eth_tag})" || echo "" )"
 done
 
-n_pass=$(grep -c '^PASS' "$SUMMARY_FILE" 2>/dev/null || echo 0)
-n_fail=$(grep -c '^FAIL' "$SUMMARY_FILE" 2>/dev/null || echo 0)
+# grep -c always prints the count (even 0) then exits 1 on no matches,
+# so "|| echo 0" would double-print and break arithmetic.  Count manually.
+n_pass=0; n_fail=0
+while IFS='|' read -r result _rest; do
+    case "$result" in
+        PASS) n_pass=$(( n_pass + 1 ));;
+        FAIL) n_fail=$(( n_fail + 1 ));;
+    esac
+done < "$SUMMARY_FILE"
 n_total=$(( n_pass + n_fail ))
 rm -f "$SUMMARY_FILE"
 
