@@ -969,7 +969,6 @@ def run_e4_grid(
             "mcc_ystar": mcc_ystar,
         }
         rows.append(row)
-        lgbm_results[cfg_hash] = pr_ystar if not np.isnan(pr_auc_ystar) else float("nan")
         lgbm_results[cfg_hash] = pr_auc_ystar
 
         # Cache

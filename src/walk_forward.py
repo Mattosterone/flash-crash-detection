@@ -549,8 +549,10 @@ def run_walk_forward(
             y_tr_full = y_full[train_mask]
             w_tr_full = weights.reindex(event_times).values[train_mask]
 
-            # Test mask: events starting in this month
-            ev_arr = event_times.to_numpy()
+            # Test mask: events starting in this month.
+            # Strip tz from UTC-aware index so np.datetime64(tz_naive_ts) comparison works.
+            ev_arr = (event_times.tz_localize(None) if event_times.tz is not None
+                      else event_times).to_numpy()
             test_mask = (ev_arr >= np.datetime64(test_start_ts)) & \
                         (ev_arr < np.datetime64(test_end_ts))
             X_te = X_arr[test_mask]
