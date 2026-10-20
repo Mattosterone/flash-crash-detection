@@ -12,24 +12,26 @@ from pathlib import Path
 # Set FCD_MODE=full (or pass --full to run_all.py) for paper results.
 # Default is "light" for development / smoke-test runs.
 RUN_MODE: str = os.environ.get("FCD_MODE", "light")
-if RUN_MODE not in {"light", "full"}:
-    raise ValueError(f"FCD_MODE must be 'light' or 'full', got {RUN_MODE!r}")
+if RUN_MODE not in {"light", "full", "tiny"}:
+    raise ValueError(f"FCD_MODE must be 'light', 'full', or 'tiny', got {RUN_MODE!r}")
 
 # Market selector — both raw files share the same column layout
 MARKET: str = os.environ.get("FCD_MARKET", "EURUSD")
 if MARKET not in {"EURUSD", "ETHUSD"}:
     raise ValueError(f"FCD_MARKET must be 'EURUSD' or 'ETHUSD', got {MARKET!r}")
 
-LIGHTWEIGHT_MODE: bool = RUN_MODE == "light"
-SAMPLE_ROWS: int = 200_000       # Use last N rows in lightweight mode
+LIGHTWEIGHT_MODE: bool = RUN_MODE in {"light", "tiny"}  # tiny inherits light behaviour
+TINY_MODE: bool = RUN_MODE == "tiny"
+# tiny uses half the rows of light — fast code-path test, numbers meaningless
+SAMPLE_ROWS: int = 100_000 if TINY_MODE else (200_000 if LIGHTWEIGHT_MODE else 0)
 USE_FLOAT32: bool = True         # Convert float64 -> float32 to halve memory
 
 # ======================================================================
 # PARALLELISM — single level: models get N_JOBS, search wrappers use 1
 # ======================================================================
-# In light mode default to 2 threads to avoid nested-parallelism OOM.
+# tiny → 1 thread (no parallelism overhead); light → 2; full → all cores.
 # Override with FCD_N_JOBS=<n> env var for any run.
-N_JOBS: int = int(os.environ.get("FCD_N_JOBS", 2 if LIGHTWEIGHT_MODE else -1))
+N_JOBS: int = int(os.environ.get("FCD_N_JOBS", 1 if TINY_MODE else (2 if LIGHTWEIGHT_MODE else -1)))
 
 # ======================================================================
 # PATHS
@@ -514,7 +516,54 @@ SMOKE: dict = {
     "E4_GRID_CONFIGS": 2,    # number of barrier configs in E4 sensitivity grid
 }
 
-if LIGHTWEIGHT_MODE:
+# ======================================================================
+# TINY SMOKE BUDGET — < 20 min, < 500 MB RSS, numbers are meaningless
+# Do NOT use TINY_SMOKE values directly in src/ modules.
+# ======================================================================
+TINY_SMOKE: dict = {
+    "DL_MAX_EPOCHS": 1,
+    "TUNING_N_ITER": 0,             # no hyperparameter tuning
+    "BOOTSTRAP_N": 10,
+    "IG_SAMPLES": 50,
+    "SHAP_SAMPLES": 50,
+    "WALK_FORWARD_TEST_MONTHS": 1,  # single test month
+    "E4_GRID_CONFIGS": 2,           # 1 one-at-a-time + 1 factorial
+    "E4_OAT_CONFIGS": 1,
+    "E4_FACTORIAL_CONFIGS": 1,
+}
+
+# Flag consumed by models_ml __main__ to skip RandomizedSearchCV entirely.
+# Set to False in tiny mode; True elsewhere.
+ML_TUNE: bool = not TINY_MODE
+
+if TINY_MODE:
+    # ── Tiny caps (tighter than light, for < 20 min full chain) ──────────
+    DL_MAX_EPOCHS = TINY_SMOKE["DL_MAX_EPOCHS"]
+    TUNING_N_ITER = TINY_SMOKE["TUNING_N_ITER"]
+    BOOTSTRAP_N = TINY_SMOKE["BOOTSTRAP_N"]
+    TUNING_INNER_CV_SPLITS = 2             # 2-fold inner threshold CV
+    # ML tree counts — tiny only needs to reach the end, not converge
+    LGBM_PARAMS["n_estimators"] = 20
+    XGBOOST_PARAMS["n_estimators"] = 20
+    RF_PARAMS["n_estimators"] = 20
+    RF_PARAMS["max_depth"] = 4
+    LOGREG_PARAMS["max_iter"] = 200
+    # DL architecture — smallest viable model
+    DL_HIDDEN_SIZE = 16
+    DL_BATCH_SIZE = 32
+    TRANSFORMER_D_MODEL = 16
+    TRANSFORMER_FF_DIM = 64              # 4 × d_model=16
+    # Walk-forward: 1 test month, two retrain schedules
+    WF_RETRAIN_SCHEDULES = ["never", "1m"]
+    # GRU lookback ablation: only two values
+    SIG_GRU_LOOKBACK_VALUES = [5, 10]
+    # SHAP / IG caps
+    SHAP_CAP_LIGHT = 50
+    # XGBoost OMP fix (N_JOBS=1 already, but make it explicit)
+    XGBOOST_PARAMS["n_jobs"] = 1
+
+elif LIGHTWEIGHT_MODE:
+    # ── Light caps (existing behaviour — do not change) ───────────────────
     DL_MAX_EPOCHS = SMOKE["DL_MAX_EPOCHS"]
     TUNING_N_ITER = SMOKE["TUNING_N_ITER"]
     BOOTSTRAP_N = SMOKE["BOOTSTRAP_N"]
@@ -530,12 +579,12 @@ if LIGHTWEIGHT_MODE:
 # ======================================================================
 
 def table_path(name: str) -> Path:
-    """Return TABLES_DIR / <name>[_LIGHT].csv, auto-suffixed in light mode."""
-    suffix = "_LIGHT" if LIGHTWEIGHT_MODE else ""
+    """Return TABLES_DIR / <name>[_TINY|_LIGHT].csv, auto-suffixed by mode."""
+    suffix = "_TINY" if TINY_MODE else ("_LIGHT" if LIGHTWEIGHT_MODE else "")
     return TABLES_DIR / f"{name}{suffix}.csv"
 
 
 def figure_path(name: str, ext: str = "png") -> Path:
-    """Return FIGURES_DIR / <name>[_LIGHT].<ext>, auto-suffixed in light mode."""
-    suffix = "_LIGHT" if LIGHTWEIGHT_MODE else ""
+    """Return FIGURES_DIR / <name>[_TINY|_LIGHT].<ext>, auto-suffixed by mode."""
+    suffix = "_TINY" if TINY_MODE else ("_LIGHT" if LIGHTWEIGHT_MODE else "")
     return FIGURES_DIR / f"{name}{suffix}.{ext}"

@@ -51,8 +51,9 @@ elif "FCD_MODE" not in os.environ:
 
 # ── Thread limiting — MUST precede numpy/sklearn/lightgbm/torch imports ──────
 # Compute N_JOBS from the same defaults as config.py so children inherit it.
-_is_light = os.environ.get("FCD_MODE", "light") == "light"
-_n_jobs_default = 2 if _is_light else -1
+_fcd_mode = os.environ.get("FCD_MODE", "light")
+_is_light = _fcd_mode in {"light", "tiny"}
+_n_jobs_default = 1 if _fcd_mode == "tiny" else (2 if _is_light else -1)
 _n_jobs = int(os.environ.get("FCD_N_JOBS", _n_jobs_default))
 os.environ.setdefault("FCD_N_JOBS", str(_n_jobs))
 # Cap BLAS / OpenMP threads when N_JOBS is a finite positive integer.
@@ -295,7 +296,11 @@ def main() -> None:
     )
     logger.info("PROCESSED_DATA_DIR: %s", config.PROCESSED_DATA_DIR)
     logger.info("RESULTS_DIR:        %s", config.RESULTS_DIR)
-    if config.LIGHTWEIGHT_MODE:
+    if config.TINY_MODE:
+        logger.warning(
+            "TINY MODE — outputs tagged _TINY; numbers meaningless; code-path test only"
+        )
+    elif config.LIGHTWEIGHT_MODE:
         logger.warning("LIGHTWEIGHT MODE — outputs tagged _LIGHT, not for paper")
 
     set_reproducibility(config.RANDOM_SEED)

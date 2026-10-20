@@ -727,7 +727,7 @@ if __name__ == "__main__":
             model_name=_args.model,
             model=all_models[_args.model],
             cv=outer_cv,
-            tune=True,
+            tune=config.ML_TUNE,
         )
         _save_best_model(result, _args.model)
         part_path = config.TABLES_DIR / f"table3_{_args.model}_part.csv"
@@ -735,7 +735,7 @@ if __name__ == "__main__":
         part_df.to_csv(part_path)
         logger.info("Table 3 %s part saved -> %s", _args.model, part_path)
     else:
-        table3 = run_all_ml_models(X, y, t1, weights, tune=True)
+        table3 = run_all_ml_models(X, y, t1, weights, tune=config.ML_TUNE)
         print("\n" + "=" * 70)
         print("TABLE 3 — ML Models (Purged-Embargo CV, Adaptive Labels)")
         print("=" * 70)
