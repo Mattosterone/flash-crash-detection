@@ -208,7 +208,22 @@ def integrated_gradients_analysis(
         ``feature_importance``: pd.DataFrame — columns: feature, mean_abs_ig, rank
         ``temporal_importance``: pd.DataFrame — columns: timestep, mean_abs_ig
     """
-    from captum.attr import IntegratedGradients
+    try:
+        from captum.attr import IntegratedGradients
+    except ImportError:
+        logger.warning(
+            "captum not installed — skipping Integrated Gradients analysis. "
+            "Install with: pip install captum"
+        )
+        return {
+            "attributions": np.zeros((0, 1, len(config.FEATURE_NAMES))),
+            "feature_importance": pd.DataFrame(
+                {"feature": config.FEATURE_NAMES,
+                 "mean_abs_ig": [float("nan")] * len(config.FEATURE_NAMES),
+                 "rank": range(1, len(config.FEATURE_NAMES) + 1)}
+            ),
+            "temporal_importance": pd.DataFrame({"timestep": [], "mean_abs_ig": []}),
+        }
 
     feature_names = config.FEATURE_NAMES
     n_seq, lookback, n_feat = X_sequences.shape

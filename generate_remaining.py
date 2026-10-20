@@ -95,8 +95,8 @@ table1 = pd.DataFrame([
     {"Item": "Embargo duration (approx)", "Value": str(embargo_td).split(".")[0]},
     {"Item": "LIGHTWEIGHT_MODE",          "Value": str(config.LIGHTWEIGHT_MODE)},
 ])
-table1.to_csv(TABS / "table1_dataset_summary.csv", index=False)
-print("  -> table1_dataset_summary.csv")
+table1.to_csv(config.table_path("table1_dataset_summary"), index=False)
+print(f"  -> {config.table_path('table1_dataset_summary').name}")
 
 # ──────────────────────────────────────────────────────────────────────────────
 # TABLE 2 — CLASS DISTRIBUTION PER CV FOLD
@@ -124,8 +124,8 @@ for fold_idx, (train_idx, test_idx) in enumerate(cv.split(X, y)):
     })
 
 table2 = pd.DataFrame(rows)
-table2.to_csv(TABS / "table2_class_distribution.csv", index=False)
-print("  -> table2_class_distribution.csv")
+table2.to_csv(config.table_path("table2_class_distribution"), index=False)
+print(f"  -> {config.table_path('table2_class_distribution').name}")
 print(table2.to_string(index=False))
 
 # ──────────────────────────────────────────────────────────────────────────────
@@ -199,8 +199,8 @@ else:
 
 if table6_rows:
     table6 = pd.concat(table6_rows, ignore_index=True)
-    table6.to_csv(TABS / "table6_top_features.csv", index=False)
-    print("  -> table6_top_features.csv")
+    table6.to_csv(config.table_path("table6_top_features"), index=False)
+    print(f"  -> {config.table_path('table6_top_features').name}")
 
 del table6_rows
 gc.collect()
@@ -482,14 +482,14 @@ print("COMPLETENESS CHECK")
 print("=" * 70)
 
 expected_tables = {
-    "table1_dataset_summary.csv":     "Table 1: Dataset summary",
-    "table2_class_distribution.csv":  "Table 2: Class distribution per fold",
-    "table3_main_performance.csv":    "Table 3: Main model performance",
-    "table4_labeling_comparison.csv": "Table 4: Standard vs adaptive labeling",
-    "table5_leakage_comparison.csv":  "Table 5: Purged vs standard CV (leakage)",
-    "table6_top_features.csv":        "Table 6: Top features per model",
-    "table7_computational.csv":       "Table 7: Computational feasibility",
-    "table8_robustness.csv":          "Table 8: Robustness checks",
+    config.table_path("table1_dataset_summary").name: "Table 1: Dataset summary",
+    config.table_path("table2_class_distribution").name: "Table 2: Class distribution per fold",
+    config.table_path("table3_main_performance").name: "Table 3: Main model performance",
+    config.table_path("table4_labeling_comparison").name: "Table 4: Standard vs adaptive labeling",
+    config.table_path("table5_leakage_comparison").name: "Table 5: Purged vs standard CV (leakage)",
+    config.table_path("table6_top_features").name: "Table 6: Top features per model",
+    config.table_path("table7_computational").name: "Table 7: Computational feasibility",
+    config.table_path("table8_robustness").name: "Table 8: Robustness checks",
 }
 
 expected_figures = {

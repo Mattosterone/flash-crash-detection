@@ -523,18 +523,16 @@ def run_walk_forward(
         last_scaler: Optional[StandardScaler] = None
         last_X_tr: Optional[np.ndarray] = None
 
-        # Initial training data: all events with t1 < first test month start
-        first_test_start = test_months[0].start_time.tz_localize("UTC") if \
-            test_months[0].start_time.tzinfo is None else test_months[0].start_time
-
-        # Handle timezone-naive index
-        if event_times.tzinfo is not None:
-            first_ts = first_test_start
-        else:
-            first_ts = test_months[0].to_timestamp()
+        # t1 is stored tz-naive in parquet regardless of index timezone;
+        # use tz-naive timestamps for all t1 comparisons to avoid
+        # "Cannot compare tz-naive and tz-aware" errors.
+        first_ts = test_months[0].to_timestamp()  # tz-naive
 
         # Mask: events whose labels ended before the first test month
         t1_aligned = t1.reindex(event_times)
+        # Strip tz if t1 somehow acquired one (defensive)
+        if hasattr(t1_aligned, "dt") and t1_aligned.dt.tz is not None:
+            t1_aligned = t1_aligned.dt.tz_localize(None)
         train_mask_init = t1_aligned < first_ts
 
         current_model = None

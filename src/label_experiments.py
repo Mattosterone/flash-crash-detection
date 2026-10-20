@@ -837,7 +837,7 @@ def run_e4_grid(
     pd.DataFrame
         One row per (config_hash, model) with metrics.
     """
-    from src.cusum import detect_events as _cusum_detect  # for m-variation
+    from src.cusum import cusum_filter as _cusum_detect  # for m-variation
 
     close = df_clean["close"]
     ystar_series = y_star(df_clean, events)
@@ -1017,7 +1017,7 @@ def run_e4_grid(
                 events_m = events
                 if cfg["m"] != config.CUSUM_THRESHOLD_MULTIPLIER:
                     try:
-                        from src.cusum import detect_events as _cusum_detect
+                        from src.cusum import cusum_filter as _cusum_detect
                         events_m = _cusum_detect(
                             df_clean["log_return"].dropna(),
                             threshold_multiplier=cfg["m"],
