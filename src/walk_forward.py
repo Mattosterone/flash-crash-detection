@@ -196,7 +196,7 @@ def _fit_gru_model(
     input_size: int,
 ) -> object:
     """Fit GRU on training data.  Returns the trained model in eval mode."""
-    from src.models_dl import CrashDetector, SequenceDataset, _get_class_weights_tensor
+    from src.models_dl import CrashDetector, SequenceDataset
 
     device = _get_device()
     model = CrashDetector(
@@ -228,7 +228,10 @@ def _fit_gru_model(
         val_ds, batch_size=config.DL_BATCH_SIZE, shuffle=False, drop_last=False
     ) if len(val_ds) > 0 else None
 
-    pos_weight = _get_class_weights_tensor(y_tr, device)
+    n_neg = int((y_tr == 0).sum())
+    n_pos = int((y_tr == 1).sum())
+    pw_val = n_neg / max(n_pos, 1)
+    pos_weight = torch.tensor([pw_val], dtype=torch.float32, device=device)
     criterion  = torch.nn.BCEWithLogitsLoss(pos_weight=pos_weight)
     optimizer  = torch.optim.Adam(
         model.parameters(), lr=config.DL_LEARNING_RATE, weight_decay=config.DL_WEIGHT_DECAY
@@ -662,7 +665,8 @@ def run_walk_forward(
                 last_month = test_months[-1]
                 last_start = last_month.to_timestamp()
                 last_end   = (last_month + 1).to_timestamp()
-                ev_arr2 = event_times.to_numpy()
+                ev_arr2 = (event_times.tz_localize(None) if event_times.tz is not None
+                           else event_times).to_numpy()
                 last_test_mask = (ev_arr2 >= np.datetime64(last_start)) & \
                                  (ev_arr2 < np.datetime64(last_end))
                 X_sample = X_arr[last_test_mask]
@@ -682,7 +686,7 @@ def run_walk_forward(
 
     # ---- Save outputs ----
     exp_dir = config.EXPERIMENTS_DIR
-    suffix = "_LIGHT" if config.LIGHTWEIGHT_MODE else ""
+    suffix = "_TINY" if config.TINY_MODE else ("_LIGHT" if config.LIGHTWEIGHT_MODE else "")
 
     # Monthly metrics table
     if monthly_rows:
