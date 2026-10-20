@@ -212,7 +212,7 @@ def run_market_transfer(
             continue
 
         X_v = X.loc[common_idx].values.astype(np.float32)
-        y_v = labels_df.loc[common_idx, "label"].values.astype(np.int32)
+        y_v = labels_df.loc[common_idx, "bin"].values.astype(np.int32)
         t1_v = t1.reindex(common_idx)
         w_v  = weights.reindex(common_idx).values
 
@@ -220,7 +220,7 @@ def run_market_transfer(
         if ystar_series is not None:
             ystar_common = ystar_series.reindex(common_idx).dropna()
             if len(ystar_common) > 0:
-                y_tbm_aligned = labels_df.loc[ystar_common.index, "label"]
+                y_tbm_aligned = labels_df.loc[ystar_common.index, "bin"]
                 agreement = float((y_tbm_aligned.values == ystar_common.values).mean())
                 ystar_rows.append({
                     "market":     config.MARKET,

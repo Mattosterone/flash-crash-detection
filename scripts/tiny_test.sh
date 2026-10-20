@@ -1,10 +1,14 @@
 #!/usr/bin/env bash
 # scripts/tiny_test.sh — end-to-end code-path test for FCD_MODE=tiny
 #
-# Runs every pipeline phase one-at-a-time for EURUSD, then ETHUSD.
-# Prints PASS/FAIL per phase plus the error tail on failures.
-# Continues after failures and prints a summary table at the end.
+# A phase is PASS only if:
+#   1. run_all.py --only <phase> exits 0, AND
+#   2. all expected output files for that phase exist.
 #
+# On failure the run_all.py log (which embeds the last 30 lines of the
+# subprocess log) is printed and kept at results/revision_tiny/<MARKET>/logs/.
+#
+# Continues after failures; prints a summary table; exits 1 if any FAIL.
 # Target: full chain < 20 min, peak RSS < 500 MB.
 #
 # Usage:
@@ -14,7 +18,6 @@
 PYTHON="${PYTHON:-python3}"
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 
-# All phases in pipeline order — same as PHASE_ORDER in run_all.py
 PHASES=(
     pipeline
     features
@@ -32,19 +35,68 @@ PHASES=(
 
 MARKETS=(EURUSD ETHUSD)
 
-# ── ANSI colours (suppress when not a terminal) ───────────────────────────────
+# ── ANSI colours ──────────────────────────────────────────────────────────────
 if [ -t 1 ]; then
-    RED='\033[0;31m'; GREEN='\033[0;32m'; CYAN='\033[0;36m'; RESET='\033[0m'
+    RED='\033[0;31m'; GREEN='\033[0;32m'; CYAN='\033[0;36m'
+    YELLOW='\033[0;33m'; RESET='\033[0m'
 else
-    RED=''; GREEN=''; CYAN=''; RESET=''
+    RED=''; GREEN=''; CYAN=''; YELLOW=''; RESET=''
 fi
 
-# ── Result accumulation (portable: no associative arrays) ────────────────────
-# One line per run written to a temp file: RESULT|MARKET|PHASE|ELAPSED
+# ── Expected output check ─────────────────────────────────────────────────────
+# Returns 0 (ok) or 1 (missing); prints missing paths.
+# Suffix: _TINY in tiny mode.
+check_outputs() {
+    local market="$1" phase="$2"
+    local res_dir="$ROOT/results/revision_tiny/$market"
+    local oof_dir="$res_dir/oof"
+    local exp_dir="$res_dir/experiments"
+    local tab_dir="$res_dir/tables"
+    local ok=0
+
+    check_file() {
+        if [ ! -f "$1" ]; then
+            printf '  %sMISSING%s %s\n' "$YELLOW" "$RESET" "$1"
+            ok=1
+        fi
+    }
+
+    case "$phase" in
+        models_dl)
+            check_file "$oof_dir/oof_rnn_A1.parquet"
+            check_file "$oof_dir/oof_lstm_A1.parquet"
+            check_file "$oof_dir/oof_gru_A1.parquet"
+            check_file "$oof_dir/oof_transformer_A1.parquet"
+            check_file "$oof_dir/oof_tcn_A1.parquet"
+            ;;
+        label_experiments)
+            check_file "$exp_dir/e4_summary.csv"
+            ;;
+        walk_forward)
+            check_file "$tab_dir/e7_monthly_metrics_TINY.csv"
+            ;;
+        market_transfer)
+            check_file "$tab_dir/e10_market_transfer_TINY.csv"
+            ;;
+        final)
+            check_file "$tab_dir/table1_dataset_summary_TINY.csv"
+            ;;
+        # No extra output checks for phases below — rc==0 is sufficient
+        pipeline|features|models_ml|evaluation|robustness|interpretability|significance)
+            ;;
+    esac
+    return $ok
+}
+
+# ── Result accumulation ───────────────────────────────────────────────────────
 SUMMARY_FILE="$(mktemp)"
 
 run_phase() {
     local market="$1" phase="$2"
+    local res_dir="$ROOT/results/revision_tiny/$market"
+    local logs_dir="$res_dir/logs"
+    mkdir -p "$logs_dir"
+
     printf '\n%s──────────────────────────────────────────────────────────%s\n' \
         "$CYAN" "$RESET"
     printf '%s  FCD_MODE=tiny  MARKET=%-7s  PHASE=%s%s\n' \
@@ -52,29 +104,43 @@ run_phase() {
     printf '%s──────────────────────────────────────────────────────────%s\n' \
         "$CYAN" "$RESET"
 
-    local logfile start_ts rc elapsed
-    logfile="$(mktemp)"
+    # run_all.py's own logging (phase start/end + embedded subprocess tail)
+    local runlog="$logs_dir/run_all_${phase}.log"
+    local start_ts rc elapsed
+
     start_ts=$(date +%s)
 
     FCD_MODE=tiny FCD_MARKET="$market" \
         "$PYTHON" "$ROOT/run_all.py" --only "$phase" \
-        >"$logfile" 2>&1
+        >"$runlog" 2>&1
     rc=$?
 
     elapsed=$(( $(date +%s) - start_ts ))
 
-    if [ "$rc" -eq 0 ]; then
+    # Check expected outputs even on rc==0
+    local outputs_ok=0
+    check_outputs "$market" "$phase" || outputs_ok=1
+
+    if [ "$rc" -eq 0 ] && [ "$outputs_ok" -eq 0 ]; then
         printf '%sPASS%s  %s / %s  (%ds)\n' "$GREEN" "$RESET" "$phase" "$market" "$elapsed"
         printf 'PASS|%s|%s|%d\n' "$market" "$phase" "$elapsed" >> "$SUMMARY_FILE"
     else
-        printf '%sFAIL%s  %s / %s  (%ds, rc=%d)\n' \
-            "$RED" "$RESET" "$phase" "$market" "$elapsed" "$rc"
+        local reason=""
+        [ "$rc" -ne 0 ]       && reason="rc=$rc"
+        [ "$outputs_ok" -ne 0 ] && reason="${reason:+$reason, }missing outputs"
+        printf '%sFAIL%s  %s / %s  (%ds, %s)\n' \
+            "$RED" "$RESET" "$phase" "$market" "$elapsed" "$reason"
         printf 'FAIL|%s|%s|%d\n' "$market" "$phase" "$elapsed" >> "$SUMMARY_FILE"
-        printf '  %s--- last 20 lines of output ---%s\n' "$RED" "$RESET"
-        tail -20 "$logfile" | sed 's/^/  | /'
+        printf '  %s--- run_all.py log: %s ---%s\n' "$RED" "$runlog" "$RESET"
+        tail -30 "$runlog" | sed 's/^/  | /'
+        # Also show the subprocess phase log if it exists
+        local phase_log="$logs_dir/phase_${phase}.log"
+        if [ -f "$phase_log" ]; then
+            printf '  %s--- subprocess log: %s ---%s\n' "$RED" "$phase_log" "$RESET"
+            tail -20 "$phase_log" | sed 's/^/  | /'
+        fi
     fi
-
-    rm -f "$logfile"
+    # Logs are kept (not deleted) for post-mortem inspection
 }
 
 # ── Main loop ─────────────────────────────────────────────────────────────────
@@ -88,10 +154,7 @@ for market in "${MARKETS[@]}"; do
         "$CYAN" "$RESET"
 
     for phase in "${PHASES[@]}"; do
-        # subshell so a crash inside run_phase never kills the outer loop
         (run_phase "$market" "$phase") || true
-        # re-read last line written to SUMMARY_FILE — subshell writes to it
-        # via file path which is shared with the parent (same filesystem)
     done
 done
 
@@ -104,40 +167,38 @@ printf '%s  SUMMARY — FCD_MODE=tiny   total elapsed: %ds%s\n' \
     "$CYAN" "$TOTAL_ELAPSED" "$RESET"
 printf '%s════════════════════════════════════════════════════════════%s\n' \
     "$CYAN" "$RESET"
-printf '%-24s  %-10s  %-10s\n' "PHASE" "EURUSD" "ETHUSD"
-printf '%-24s  %-10s  %-10s\n' "-----" "------" "------"
+printf '%-24s  %-12s  %-12s\n' "PHASE" "EURUSD" "ETHUSD"
+printf '%-24s  %-12s  %-12s\n' "-----" "------" "------"
 
 for phase in "${PHASES[@]}"; do
-    eu_line=$(grep "^[A-Z]*|EURUSD|${phase}|" "$SUMMARY_FILE" 2>/dev/null | tail -1)
+    eu_line=$(grep  "^[A-Z]*|EURUSD|${phase}|" "$SUMMARY_FILE" 2>/dev/null | tail -1)
     eth_line=$(grep "^[A-Z]*|ETHUSD|${phase}|" "$SUMMARY_FILE" 2>/dev/null | tail -1)
 
-    eu_result="${eu_line%%|*}"    # first field
-    eth_result="${eth_line%%|*}"
-
-    eu_elapsed=$(echo "$eu_line"  | cut -d'|' -f4)
+    eu_result="${eu_line%%|*}";  eu_result="${eu_result:-SKIP}"
+    eth_result="${eth_line%%|*}"; eth_result="${eth_result:-SKIP}"
+    eu_elapsed=$(echo  "$eu_line"  | cut -d'|' -f4)
     eth_elapsed=$(echo "$eth_line" | cut -d'|' -f4)
 
-    eu_result="${eu_result:-SKIP}"
-    eth_result="${eth_result:-SKIP}"
+    case "$eu_result" in
+        PASS) eu_disp="${GREEN}PASS${RESET}" ;;
+        FAIL) eu_disp="${RED}FAIL${RESET}"   ;;
+        *)    eu_disp="SKIP" ;;
+    esac
+    case "$eth_result" in
+        PASS) eth_disp="${GREEN}PASS${RESET}" ;;
+        FAIL) eth_disp="${RED}FAIL${RESET}"   ;;
+        *)    eth_disp="SKIP" ;;
+    esac
 
-    if   [ "$eu_result"  = "PASS" ]; then eu_disp="${GREEN}PASS${RESET}"
-    elif [ "$eu_result"  = "FAIL" ]; then eu_disp="${RED}FAIL${RESET}"
-    else                                   eu_disp="SKIP"; fi
-
-    if   [ "$eth_result" = "PASS" ]; then eth_disp="${GREEN}PASS${RESET}"
-    elif [ "$eth_result" = "FAIL" ]; then eth_disp="${RED}FAIL${RESET}"
-    else                                   eth_disp="SKIP"; fi
-
-    eu_tag="${eu_elapsed:+${eu_elapsed}s}"
-    eth_tag="${eth_elapsed:+${eth_elapsed}s}"
+    eu_tag="${eu_elapsed:+(${eu_elapsed}s)}"
+    eth_tag="${eth_elapsed:+(${eth_elapsed}s)}"
 
     printf '%-24s  ' "$phase"
-    printf "${eu_disp}%-6s  " "$( [ -n "$eu_tag"  ] && echo " (${eu_tag})"  || echo "" )"
-    printf "${eth_disp}%-6s\n" "$( [ -n "$eth_tag" ] && echo " (${eth_tag})" || echo "" )"
+    printf "${eu_disp} %-8s  " "$eu_tag"
+    printf "${eth_disp} %-8s\n"  "$eth_tag"
 done
 
-# grep -c always prints the count (even 0) then exits 1 on no matches,
-# so "|| echo 0" would double-print and break arithmetic.  Count manually.
+# Count manually (grep -c exits 1 on no matches, breaking arithmetic)
 n_pass=0; n_fail=0
 while IFS='|' read -r result _rest; do
     case "$result" in

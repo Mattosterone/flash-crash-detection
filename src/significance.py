@@ -574,7 +574,7 @@ def main() -> None:
 
     feature_cols = config.FEATURE_NAMES
     X = X_y[feature_cols].astype(np.float32)
-    y = X_y["label"].astype(int)
+    y = X_y["bin"].astype(int)
     t1 = X_y["t1"] if "t1" in X_y.columns else (
         X_y.index.to_series() + pd.Timedelta(hours=1)
     )

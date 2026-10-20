@@ -943,8 +943,13 @@ def train_evaluate_dl(
         if ctx_len > 0:
             ctx_global_start = max(0, int(test_idx[0]) - ctx_len)
             X_ctx_raw = X_arr[ctx_global_start : int(test_idx[0])]
-            # Scale with training scaler (features only — no leakage)
-            X_ctx_sc = scaler.transform(X_ctx_raw).astype(np.float32)
+            # Scale with training scaler (features only — no leakage).
+            # Guard: test_idx[0] may be 0 or near the array start, yielding
+            # an empty slice that scaler.transform cannot handle.
+            if len(X_ctx_raw) > 0:
+                X_ctx_sc = scaler.transform(X_ctx_raw).astype(np.float32)
+            else:
+                X_ctx_sc = np.zeros((0, X_arr.shape[1]), dtype=np.float32)
             if len(X_ctx_sc) < ctx_len:
                 pad = np.zeros(
                     (ctx_len - len(X_ctx_sc), X_arr.shape[1]), dtype=np.float32

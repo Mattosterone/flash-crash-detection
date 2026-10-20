@@ -366,69 +366,82 @@ gc.collect()
 
 print("\nGenerating Figure 3 (model ranking) …")
 
-t3 = pd.read_csv(TABS / "table3_main_performance.csv")
-# Metrics to show
-metrics_show = ["roc_auc_mean", "pr_auc_mean", "f1_mean", "recall_mean",
-                "precision_mean", "mcc_mean"]
-metric_labels = ["ROC-AUC", "PR-AUC", "F1", "Recall", "Precision", "MCC"]
+_t3_main = TABS / "table3_main_performance.csv"
+_t3_ml   = TABS / "table3_ml_part.csv"
+if _t3_main.exists():
+    t3 = pd.read_csv(_t3_main)
+elif _t3_ml.exists():
+    logging.warning("table3_main_performance.csv missing — falling back to ML-only table")
+    t3 = pd.read_csv(_t3_ml, index_col=0).reset_index()
+else:
+    logging.warning("No table3 found — Figure 3 skipped")
+    t3 = pd.DataFrame(columns=["model"])
 
-models = t3["model"].tolist()
-n_models = len(models)
-n_metrics = len(metrics_show)
 
-model_colors = []
-color_lookup = {
-    "LightGBM":      config.MODEL_COLORS["lgbm"],
-    "XGBoost":       config.MODEL_COLORS["xgboost"],
-    "Random Forest": config.MODEL_COLORS["rf"],
-    "RNN":           config.MODEL_COLORS["rnn"],
-    "LSTM":          config.MODEL_COLORS["lstm"],
-    "GRU":           config.MODEL_COLORS["gru"],
-}
-for m in models:
-    model_colors.append(color_lookup.get(m, "#888888"))
+if t3.empty:
+    print("  (skipped — table3 not available)")
+else:
+    # Metrics to show
+    metrics_show = ["roc_auc_mean", "pr_auc_mean", "f1_mean", "recall_mean",
+                    "precision_mean", "mcc_mean"]
+    metric_labels = ["ROC-AUC", "PR-AUC", "F1", "Recall", "Precision", "MCC"]
 
-fig, axes = plt.subplots(2, 3, figsize=(12, 7))
-axes = axes.ravel()
+    models = t3["model"].tolist()
+    n_models = len(models)
 
-for ax_i, (met, label) in enumerate(zip(metrics_show, metric_labels)):
-    ax = axes[ax_i]
-    vals = t3[met].values
-    std_col = met.replace("_mean", "_std")
-    errs = t3[std_col].values if std_col in t3.columns else np.zeros(n_models)
+    model_colors = []
+    color_lookup = {
+        "LightGBM":      config.MODEL_COLORS["lgbm"],
+        "XGBoost":       config.MODEL_COLORS["xgboost"],
+        "Random Forest": config.MODEL_COLORS["rf"],
+        "RNN":           config.MODEL_COLORS["rnn"],
+        "LSTM":          config.MODEL_COLORS["lstm"],
+        "GRU":           config.MODEL_COLORS["gru"],
+    }
+    for m in models:
+        model_colors.append(color_lookup.get(m, "#888888"))
 
-    bars = ax.bar(range(n_models), vals, yerr=errs, capsize=4,
-                  color=model_colors, alpha=0.85, edgecolor="white", linewidth=0.5)
-    ax.set_xticks(range(n_models))
-    ax.set_xticklabels(models, rotation=30, ha="right",
-                       fontsize=config.FIGURE_TICK_SIZE)
-    ax.set_ylabel(label, fontsize=config.FIGURE_LABEL_SIZE)
-    ax.tick_params(labelsize=config.FIGURE_TICK_SIZE)
+    fig, axes = plt.subplots(2, 3, figsize=(12, 7))
+    axes = axes.ravel()
 
-    # Highlight best
-    best_i = int(np.argmax(vals))
-    bars[best_i].set_edgecolor("black")
-    bars[best_i].set_linewidth(2.0)
+    for ax_i, (met, label) in enumerate(zip(metrics_show, metric_labels)):
+        ax = axes[ax_i]
+        vals = t3[met].values if met in t3.columns else np.zeros(n_models)
+        std_col = met.replace("_mean", "_std")
+        errs = t3[std_col].values if std_col in t3.columns else np.zeros(n_models)
 
-    # Annotate values
-    for bar_j, (v, bar) in enumerate(zip(vals, bars)):
-        ax.text(bar.get_x() + bar.get_width() / 2, v + max(errs) * 0.05,
-                f"{v:.3f}", ha="center", va="bottom",
-                fontsize=7, color="black")
+        bars = ax.bar(range(n_models), vals, yerr=errs, capsize=4,
+                      color=model_colors, alpha=0.85, edgecolor="white", linewidth=0.5)
+        ax.set_xticks(range(n_models))
+        ax.set_xticklabels(models, rotation=30, ha="right",
+                           fontsize=config.FIGURE_TICK_SIZE)
+        ax.set_ylabel(label, fontsize=config.FIGURE_LABEL_SIZE)
+        ax.tick_params(labelsize=config.FIGURE_TICK_SIZE)
 
-legend_patches = [mpatches.Patch(color=c, label=m)
-                  for m, c in color_lookup.items()]
-fig.legend(handles=legend_patches, loc="lower center",
-           ncol=n_models, fontsize=config.FIGURE_LEGEND_SIZE,
-           bbox_to_anchor=(0.5, -0.02), frameon=True)
-fig.suptitle("Figure 3: Model Performance Comparison (mean ± std, 5-fold Purged-Embargo CV)",
-             fontsize=config.FIGURE_TITLE_SIZE, y=1.01)
-fig.tight_layout()
-fig.savefig(FIGS / "figure3_model_ranking.pdf", dpi=config.FIGURE_DPI,
-            bbox_inches="tight")
-fig.savefig(FIGS / "figure3_model_ranking.png", dpi=150, bbox_inches="tight")
-plt.close(fig)
-print("  -> figure3_model_ranking.pdf")
+        # Highlight best
+        best_i = int(np.argmax(vals))
+        bars[best_i].set_edgecolor("black")
+        bars[best_i].set_linewidth(2.0)
+
+        # Annotate values
+        for bar_j, (v, bar) in enumerate(zip(vals, bars)):
+            ax.text(bar.get_x() + bar.get_width() / 2, v + max(errs) * 0.05,
+                    f"{v:.3f}", ha="center", va="bottom",
+                    fontsize=7, color="black")
+
+    legend_patches = [mpatches.Patch(color=c, label=m)
+                      for m, c in color_lookup.items()]
+    fig.legend(handles=legend_patches, loc="lower center",
+               ncol=n_models, fontsize=config.FIGURE_LEGEND_SIZE,
+               bbox_to_anchor=(0.5, -0.02), frameon=True)
+    fig.suptitle("Figure 3: Model Performance Comparison (mean ± std, 5-fold Purged-Embargo CV)",
+                 fontsize=config.FIGURE_TITLE_SIZE, y=1.01)
+    fig.tight_layout()
+    fig.savefig(FIGS / "figure3_model_ranking.pdf", dpi=config.FIGURE_DPI,
+                bbox_inches="tight")
+    fig.savefig(FIGS / "figure3_model_ranking.png", dpi=150, bbox_inches="tight")
+    plt.close(fig)
+    print("  -> figure3_model_ranking.pdf")
 
 # ──────────────────────────────────────────────────────────────────────────────
 # FIGURE 8 — INTEGRATED GRADIENTS (LSTM proxy via gradient × input)
@@ -530,8 +543,13 @@ print("\n" + "=" * 70)
 print("ABSTRACT STATISTICS (copy into paper)")
 print("=" * 70)
 
-t3 = pd.read_csv(TABS / "table3_main_performance.csv")
-best_row = t3.loc[t3["pr_auc_mean"].idxmax()]
+if _t3_main.exists():
+    t3 = pd.read_csv(_t3_main)
+elif _t3_ml.exists():
+    t3 = pd.read_csv(_t3_ml, index_col=0).reset_index()
+else:
+    t3 = pd.DataFrame(columns=["model", "pr_auc_mean"])
+best_row = t3.loc[t3["pr_auc_mean"].idxmax()] if not t3.empty else pd.Series(dtype=object)
 
 # NaN counts per table
 nan_summary = {}

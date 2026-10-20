@@ -185,11 +185,33 @@ def write_manifest(t_start: float) -> None:
 
 
 def _run_subprocess(cmd: list, tag: str, env: dict | None = None) -> bool:
-    """Run a command in a subprocess; return True on success."""
-    proc = subprocess.run(cmd, env=env if env is not None else os.environ, check=False)
+    """Run a command in a subprocess; tee stdout+stderr to a log file.
+
+    On failure the last 30 lines of the phase log are echoed into
+    __main__.log so the root cause is visible without opening a separate
+    file.  Returns True on success.
+    """
+    phase_log = config.LOGS_DIR / f"phase_{tag}.log"
+    with open(phase_log, "w") as lf:
+        proc = subprocess.run(
+            cmd,
+            env=env if env is not None else os.environ,
+            stdout=lf,
+            stderr=subprocess.STDOUT,
+            check=False,
+        )
     _log_rss(f"after_{tag}")
     if proc.returncode != 0:
-        logger.error("Subprocess %s FAILED (rc=%d)", tag, proc.returncode)
+        logger.error("Subprocess %s FAILED (rc=%d) — log: %s", tag, proc.returncode, phase_log)
+        try:
+            lines = phase_log.read_text(errors="replace").splitlines()
+            tail = lines[-30:]
+            logger.error("  ┌── last %d lines of %s ──", len(tail), phase_log.name)
+            for ln in tail:
+                logger.error("  │  %s", ln)
+            logger.error("  └──────────────────────────────────────────────")
+        except Exception:
+            pass
         return False
     return True
 
@@ -335,6 +357,8 @@ def main() -> None:
     logger.info("ALL PHASES COMPLETE in %s", _elapsed(t_total))
     logger.info("Results: %s", config.RESULTS_DIR)
     logger.info("=" * 60)
+
+    sys.exit(1 if n_failed else 0)
 
 
 if __name__ == "__main__":

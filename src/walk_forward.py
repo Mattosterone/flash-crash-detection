@@ -486,7 +486,7 @@ def run_walk_forward(
         logger.error("labels_adaptive.parquet not found at %s — aborting E7", labels_path)
         return
     labels_df = pd.read_parquet(labels_path)
-    y_full = labels_df["label"].reindex(event_times).values.astype(np.int32)
+    y_full = labels_df["bin"].reindex(event_times).values.astype(np.int32)
 
     # Determine which schedules to run per model
     schedule_model_pairs: list[tuple[str, str]] = []
