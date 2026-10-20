@@ -247,7 +247,7 @@ def _fit_gru_model(
     for epoch in range(config.DL_MAX_EPOCHS):
         model.train()
         for Xb, yb in train_loader:
-            Xb, yb = Xb.to(device), yb.to(device)
+            Xb, yb = Xb.to(device), yb.squeeze(-1).to(device)
             optimizer.zero_grad()
             # CrashDetector returns sigmoid output; use BCELoss instead
             out = model(Xb).squeeze(-1)
@@ -264,7 +264,7 @@ def _fit_gru_model(
             val_losses = []
             with torch.no_grad():
                 for Xb, yb in val_loader:
-                    Xb, yb = Xb.to(device), yb.to(device)
+                    Xb, yb = Xb.to(device), yb.squeeze(-1).to(device)
                     out = model(Xb).squeeze(-1)
                     out_logit = torch.log(out / (1 - out + 1e-8) + 1e-8)
                     val_losses.append(criterion(out_logit, yb.float()).item())
