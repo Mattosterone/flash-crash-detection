@@ -229,6 +229,64 @@ def save_table(
     return path
 
 
+def log_rss(tag: str) -> None:
+    """Append a memory snapshot (RSS + available) to memory.log.
+
+    Parameters
+    ----------
+    tag : str
+        Context label, e.g. ``"lgbm fold 2"`` or ``"after features"``.
+    """
+    try:
+        import psutil
+        proc_info = psutil.Process().memory_info()
+        rss_mb = proc_info.rss / 1024 ** 2
+        avail_mb = psutil.virtual_memory().available / 1024 ** 2
+        msg = f"[{tag}] RSS={rss_mb:.0f}MB  avail={avail_mb:.0f}MB"
+    except ImportError:
+        msg = f"[{tag}] psutil not available — skipping memory log"
+    log_path = config.LOGS_DIR / "memory.log"
+    with open(log_path, "a") as fh:
+        fh.write(msg + "\n")
+    logging.getLogger(__name__).info("Memory: %s", msg)
+
+
+def check_memory_guard(min_avail_gb: float = 1.0, tag: str = "") -> None:
+    """Raise RuntimeError if available system memory is below ``min_avail_gb``.
+
+    Call this at the start of each expensive fold or step.  If the guard
+    fires, the exception propagates up and the subprocess exits with a
+    non-zero code, which ``run_all.py`` logs and skips past.
+
+    Parameters
+    ----------
+    min_avail_gb : float
+        Minimum acceptable available memory in GB (default 1.0).
+    tag : str
+        Context label for the log message.
+
+    Raises
+    ------
+    RuntimeError
+        If available memory is below the threshold.
+    """
+    try:
+        import psutil
+        avail_gb = psutil.virtual_memory().available / 1024 ** 3
+        if avail_gb < min_avail_gb:
+            msg = (
+                f"MEMORY GUARD [{tag}]: available={avail_gb:.2f} GB < "
+                f"threshold={min_avail_gb} GB — stopping phase to prevent OOM"
+            )
+            logging.getLogger(__name__).error(msg)
+            log_path = config.LOGS_DIR / "memory.log"
+            with open(log_path, "a") as fh:
+                fh.write(msg + "\n")
+            raise RuntimeError(msg)
+    except ImportError:
+        pass  # psutil not installed; skip guard silently
+
+
 def load_result(
     name: str,
     subdir: Optional[Path] = None,

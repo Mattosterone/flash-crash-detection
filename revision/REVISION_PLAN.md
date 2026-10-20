@@ -132,6 +132,21 @@ Phase P5. Add, each runnable as python -m src.<module> and as a run_all phase:
 6. src/market_transfer.py — E10: for FCD_MARKET=ETHUSD run the pipeline with the EURUSD parameters unchanged, then A0, A1, A5 (+ A3) with LightGBM, XGBoost, GRU; E1 metrics + Y*; save to results/revision_<mode>/ETHUSD/. A summary table compares EURUSD vs ETHUSD side by side.
 ```
 
+### P5.5 — Resource safety (เพิ่ม 20 ต.ค. หลังเครื่องดับตอน P6)
+สาเหตุ: `RandomizedSearchCV(n_jobs=-1)` × `LGBMClassifier(n_jobs=-1)` = 8 processes × 8 threads บน M1 8 GB และ run_all รันทุก phase ใน process เดียว (runpy) ทำให้ memory สะสม + lightgbm/xgboost/torch โหลด OpenMP คนละตัวใน process เดียวกัน
+```text
+Phase P5.5 — resource safety. The light run crashed the whole Mac (8 GB) during models_ml lgbm fold 1 with tune=True.
+Root cause: nested parallelism (RandomizedSearchCV n_jobs=-1 x model n_jobs=-1) and all phases in one process via runpy.
+1. config.py: N_JOBS = int(os.environ.get("FCD_N_JOBS", 2 if LIGHTWEIGHT_MODE else -1)). Use exactly ONE level of parallelism:
+   search/CV wrappers (RandomizedSearchCV, any joblib.Parallel) use n_jobs=1; models (LGBM, XGB, RF, LogReg) use n_jobs=N_JOBS. Remove every hardcoded n_jobs=-1 in src/ and config.py.
+2. run_all.py: set OMP_NUM_THREADS, MKL_NUM_THREADS, OPENBLAS_NUM_THREADS, VECLIB_MAXIMUM_THREADS = N_JOBS (as str) at the very top BEFORE importing numpy/sklearn/lightgbm/torch; torch.set_num_threads(N_JOBS) in models_dl.
+3. run_all.py: run each phase as its own subprocess (subprocess.run([sys.executable, "-m", module], env=os.environ, check=False)), log return code, continue to the next phase on failure (same DONE-marker logic as run_full.sh). Add --only PHASE.
+4. Light budgets: tuning n_iter=2 and inner CV 3 folds; RF n_estimators=100; DL batch 64, epochs 3; SHAP/IG 500; bootstrap 50; E4 2 configs; walk-forward 3 months.
+5. Memory log: after each fold and each phase, log current and peak RSS (psutil) to results/.../logs/memory.log. Add a guard: if available system memory < 1.0 GB, log an error and stop the current phase cleanly (raise) instead of letting macOS freeze.
+6. DL in light mode: default device cpu (FCD_DL_DEVICE overrides); keep auto CUDA>MPS>CPU in full mode.
+Test: FCD_MODE=light python run_all.py --only models_ml while I watch Activity Monitor; report peak RSS per model. Then run the remaining phases one by one with --only.
+```
+
 ### P6 — Lightweight end-to-end + sanity gate (1–2 ชม.)
 ```text
 Phase P6. Run FCD_MODE=light python run_all.py end to end, then check every item of the sanity checklist in revision/REVISION_PLAN.md section 4 and report pass/fail per item with numbers. Fix failures before declaring done. Report total runtime per phase.

@@ -53,7 +53,7 @@ from xgboost import XGBClassifier
 
 import config
 from src.purged_cv import PurgedEmbargoKFold
-from src.utils import setup_logging
+from src.utils import check_memory_guard, log_rss, setup_logging
 
 logger = setup_logging(__name__)
 
@@ -167,10 +167,16 @@ def _inner_oof_threshold(
         if model_name == "xgboost":
             n_pos_i = int((yi_tr == 1).sum())
             n_neg_i = int((yi_tr == 0).sum())
-            inner_model.set_params(scale_pos_weight=n_neg_i / n_pos_i if n_pos_i > 0 else fold_ratio)
+            inner_model.set_params(
+                scale_pos_weight=n_neg_i / n_pos_i if n_pos_i > 0 else fold_ratio,
+            )
         inner_model.fit(Xi_tr, yi_tr)
         oof_probas.append(inner_model.predict_proba(Xi_te)[:, 1])
         oof_labels.append(yi_te)
+        # Explicit cleanup: ensures XGBoost's C destructor runs (and releases any
+        # thread-pool state) before the next clone() call.
+        del inner_model
+        gc.collect()
     if not oof_probas:
         # fallback: use in-sample (degenerate inner fold — should not happen)
         logger.warning("[%s] Inner OOF empty — falling back to in-sample threshold", model_name)
@@ -288,6 +294,7 @@ def train_evaluate_ml(
     trained_models: list[Any] = []
 
     for fold_num, (train_idx, test_idx) in enumerate(cv.split(X), start=1):
+        check_memory_guard(tag=f"{model_name} fold {fold_num} start")
         logger.info(
             "[%s] Fold %d/%d — train=%d, test=%d",
             model_name, fold_num, cv.n_splits, len(train_idx), len(test_idx),
@@ -390,6 +397,7 @@ def train_evaluate_ml(
         trained_models.append(fold_model)
         del X_tr, X_te, X_tr_sc, X_te_sc, proba_test
         gc.collect()
+        log_rss(f"{model_name} fold {fold_num}")
 
     # ── Aggregate across folds ────────────────────────────────────────────
     metric_keys = list(config.EVAL_METRICS)
@@ -481,7 +489,7 @@ def _tune_model(
     X_tmp = pd.DataFrame(X_train, index=idx)
 
     inner_cv = PurgedEmbargoKFold(
-        n_splits=config.CV_N_SPLITS,
+        n_splits=config.TUNING_INNER_CV_SPLITS,
         t1=t1_train,
         embargo_pct=config.CV_PCT_EMBARGO,
     )
@@ -493,7 +501,7 @@ def _tune_model(
         cv=inner_cv,
         scoring=config.TUNING_SCORING,
         random_state=config.RANDOM_SEED,
-        n_jobs=-1,          # use all available cores on HPC
+        n_jobs=1,           # search wrapper is serial; models use N_JOBS internally
         refit=False,        # we rebuild the model ourselves with best params
     )
 
@@ -657,13 +665,26 @@ def _build_table3(all_results: dict[str, dict]) -> pd.DataFrame:
 # ======================================================================
 
 if __name__ == "__main__":
+    import argparse as _argparse
     import sys
     sys.path.insert(0, str(config.PROJECT_ROOT))
 
     from src.utils import set_reproducibility
 
+    _parser = _argparse.ArgumentParser()
+    _parser.add_argument(
+        "--model",
+        default=None,
+        help="Run only this model (lgbm | xgboost | rf | logreg). "
+             "Default: run all models.",
+    )
+    _args = _parser.parse_args()
+
     set_reproducibility(config.RANDOM_SEED)
-    logger.info("Phase 5: ML model training | LIGHTWEIGHT_MODE=%s", config.LIGHTWEIGHT_MODE)
+    logger.info(
+        "Phase 5: ML model training | LIGHTWEIGHT_MODE=%s  model=%s",
+        config.LIGHTWEIGHT_MODE, _args.model or "all",
+    )
 
     # ── Load feature-label dataset ──────────────────────────────────────
     data_path = config.PROCESSED_DATA_DIR / "X_y_adaptive.parquet"
@@ -684,12 +705,40 @@ if __name__ == "__main__":
     if not pd.api.types.is_datetime64_any_dtype(t1):
         t1 = pd.to_datetime(t1)
 
-    # ── Run all models ───────────────────────────────────────────────────
-    table3 = run_all_ml_models(X, y, t1, weights, tune=True)
-
-    print("\n" + "=" * 70)
-    print("TABLE 3 — ML Models (Purged-Embargo CV, Adaptive Labels)")
-    print("=" * 70)
-    print(table3.to_string())
-    print("=" * 70)
-    print(f"\nSaved: {config.TABLES_DIR / 'table3_ml_part.csv'}")
+    # ── Run model(s) ─────────────────────────────────────────────────────
+    if _args.model is not None:
+        # Single-model mode: run one model and save its part of Table 3.
+        # run_all.py calls this once per model so that LightGBM and XGBoost
+        # run in separate subprocesses (avoids macOS OMP library conflict).
+        n_pos_total = int((y == 1).sum())
+        n_neg_total = int((y == 0).sum())
+        global_class_ratio = n_neg_total / n_pos_total if n_pos_total > 0 else 1.0
+        outer_cv = PurgedEmbargoKFold(
+            n_splits=config.CV_N_SPLITS,
+            t1=t1,
+            embargo_pct=config.CV_PCT_EMBARGO,
+        )
+        all_models = create_ml_models(global_class_ratio)
+        if _args.model not in all_models:
+            logger.error("Unknown model %r. Choose from: %s", _args.model, list(all_models))
+            sys.exit(1)
+        result = train_evaluate_ml(
+            X=X, y=y, t1=t1, weights=weights,
+            model_name=_args.model,
+            model=all_models[_args.model],
+            cv=outer_cv,
+            tune=True,
+        )
+        _save_best_model(result, _args.model)
+        part_path = config.TABLES_DIR / f"table3_{_args.model}_part.csv"
+        part_df = _build_table3({_args.model: result})
+        part_df.to_csv(part_path)
+        logger.info("Table 3 %s part saved -> %s", _args.model, part_path)
+    else:
+        table3 = run_all_ml_models(X, y, t1, weights, tune=True)
+        print("\n" + "=" * 70)
+        print("TABLE 3 — ML Models (Purged-Embargo CV, Adaptive Labels)")
+        print("=" * 70)
+        print(table3.to_string())
+        print("=" * 70)
+        print(f"\nSaved: {config.TABLES_DIR / 'table3_ml_part.csv'}")

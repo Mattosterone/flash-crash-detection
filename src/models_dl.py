@@ -46,6 +46,7 @@ run_all_dl_models(X, y, t1, weights)
 
 import copy
 import gc
+import os
 import pickle
 import time
 from typing import Any, Optional
@@ -516,18 +517,31 @@ def _effective_lookback() -> int:
 
 
 def detect_device() -> torch.device:
-    """Auto-detect the best available PyTorch compute device.
+    """Select the PyTorch compute device.
 
-    Priority: Apple Silicon MPS > CUDA > CPU.
+    Resolution order:
+      1. FCD_DL_DEVICE env var (explicit override, any run).
+      2. Light mode default: CPU (avoids MPS instability on M1 Air 8 GB).
+      3. Full mode auto-detect: CUDA > MPS > CPU.
 
     Returns
     -------
     torch.device
     """
-    if torch.backends.mps.is_available():
-        dev = torch.device("mps")
-    elif torch.cuda.is_available():
+    env_dev = os.environ.get("FCD_DL_DEVICE", "").strip()
+    if env_dev:
+        dev = torch.device(env_dev)
+        logger.info("FCD_DL_DEVICE override — using device: %s", dev)
+        return dev
+    if config.LIGHTWEIGHT_MODE:
+        dev = torch.device("cpu")
+        logger.info("Light mode — using device: %s (set FCD_DL_DEVICE to override)", dev)
+        return dev
+    # Full mode: prefer GPU
+    if torch.cuda.is_available():
         dev = torch.device("cuda")
+    elif torch.backends.mps.is_available():
+        dev = torch.device("mps")
     else:
         dev = torch.device("cpu")
     logger.info("Using device: %s", dev)
@@ -1283,10 +1297,11 @@ if __name__ == "__main__":
 
     from src.utils import set_reproducibility
 
+    torch.set_num_threads(max(1, config.N_JOBS))
     set_reproducibility(config.RANDOM_SEED)
     logger.info(
-        "Phase 6: DL model training | LIGHTWEIGHT_MODE=%s",
-        config.LIGHTWEIGHT_MODE,
+        "Phase 6: DL model training | LIGHTWEIGHT_MODE=%s  N_JOBS=%d",
+        config.LIGHTWEIGHT_MODE, config.N_JOBS,
     )
 
     # ── Load feature-label dataset ────────────────────────────────────────

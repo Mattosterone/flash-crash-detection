@@ -373,7 +373,7 @@ def _get_top_features(
         n_estimators=100,
         class_weight="balanced",
         random_state=config.RANDOM_SEED,
-        n_jobs=-1,
+        n_jobs=config.N_JOBS,
         verbose=-1,
     )
     # Quick fit on full data to get importances (not used for evaluation)
@@ -454,7 +454,7 @@ def run_e6c_lag_feature_trees(
                     clf = LGBMClassifier(
                         class_weight="balanced",
                         random_state=config.RANDOM_SEED,
-                        n_jobs=-1,
+                        n_jobs=config.N_JOBS,
                         verbose=-1,
                         n_estimators=200,
                         learning_rate=0.05,
@@ -463,7 +463,7 @@ def run_e6c_lag_feature_trees(
                     clf = XGBClassifier(
                         scale_pos_weight=max(1.0, n_neg / max(1, n_pos)),
                         random_state=config.RANDOM_SEED,
-                        n_jobs=-1,
+                        n_jobs=config.N_JOBS,
                         verbosity=0,
                         n_estimators=200,
                         learning_rate=0.05,

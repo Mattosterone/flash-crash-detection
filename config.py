@@ -25,6 +25,13 @@ SAMPLE_ROWS: int = 200_000       # Use last N rows in lightweight mode
 USE_FLOAT32: bool = True         # Convert float64 -> float32 to halve memory
 
 # ======================================================================
+# PARALLELISM — single level: models get N_JOBS, search wrappers use 1
+# ======================================================================
+# In light mode default to 2 threads to avoid nested-parallelism OOM.
+# Override with FCD_N_JOBS=<n> env var for any run.
+N_JOBS: int = int(os.environ.get("FCD_N_JOBS", 2 if LIGHTWEIGHT_MODE else -1))
+
+# ======================================================================
 # PATHS
 # ======================================================================
 PROJECT_ROOT = Path(__file__).resolve().parent
@@ -171,7 +178,7 @@ LGBM_PARAMS: dict = {
     "reg_lambda": 0.1,
     "class_weight": "balanced",
     "random_state": RANDOM_SEED,
-    "n_jobs": -1,
+    "n_jobs": N_JOBS,
     "verbose": -1,
 }
 
@@ -191,7 +198,7 @@ XGBOOST_PARAMS: dict = {
     "eval_metric": "aucpr",
     "use_label_encoder": False,
     "random_state": RANDOM_SEED,
-    "n_jobs": -1,
+    "n_jobs": N_JOBS,
     "verbosity": 0,
 }
 
@@ -205,7 +212,7 @@ RF_PARAMS: dict = {
     "max_features": "sqrt",
     "class_weight": "balanced_subsample",
     "random_state": RANDOM_SEED,
-    "n_jobs": -1,
+    "n_jobs": N_JOBS,
 }
 
 # ======================================================================
@@ -250,6 +257,8 @@ BOOTSTRAP_N: int = 1000
 # ======================================================================
 TUNING_N_ITER: int = 20               # number of random parameter settings sampled
 TUNING_SCORING: str = "average_precision"  # optimize PR-AUC during tuning
+# Inner CV splits for RandomizedSearchCV; reduced in light mode for speed
+TUNING_INNER_CV_SPLITS: int = CV_N_SPLITS
 
 ML_TUNING_SPACE: dict = {
     "lgbm": {
@@ -405,7 +414,7 @@ LOGREG_PARAMS: dict = {
     "solver": "lbfgs",
     "max_iter": 1000,
     "random_state": RANDOM_SEED,
-    "n_jobs": -1,
+    "n_jobs": N_JOBS,
 }
 LOGREG_C_VALUES: list = [0.01, 0.1, 1.0, 10.0, 100.0]
 
@@ -497,7 +506,7 @@ MODEL_COLORS: dict[str, str] = {
 # ======================================================================
 SMOKE: dict = {
     "DL_MAX_EPOCHS": 3,
-    "TUNING_N_ITER": 3,
+    "TUNING_N_ITER": 2,
     "BOOTSTRAP_N": 50,
     "IG_SAMPLES": 500,       # max events fed to IG explainer
     "SHAP_SAMPLES": 500,     # max events fed to SHAP explainer
@@ -509,6 +518,12 @@ if LIGHTWEIGHT_MODE:
     DL_MAX_EPOCHS = SMOKE["DL_MAX_EPOCHS"]
     TUNING_N_ITER = SMOKE["TUNING_N_ITER"]
     BOOTSTRAP_N = SMOKE["BOOTSTRAP_N"]
+    RF_PARAMS["n_estimators"] = 100        # reduce tree count for speed
+    TUNING_INNER_CV_SPLITS = 3             # fewer inner folds to cut search cost
+    # XGBoost v3 on macOS hangs when the global thread-pool size changes between
+    # the outer model (n_jobs=N_JOBS) and inner clones (n_jobs=1 for threshold
+    # computation).  Locking everything to 1 thread avoids the resize entirely.
+    XGBOOST_PARAMS["n_jobs"] = 1
 
 # ======================================================================
 # PATH HELPERS
