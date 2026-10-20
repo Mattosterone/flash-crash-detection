@@ -208,14 +208,16 @@ def _fit_gru_model(
     ).to(device)
 
     # Build sequence dataset
-    ds = SequenceDataset(X_tr, y_tr, lookback)
+    ds = SequenceDataset(X_tr, y_tr, np.arange(len(X_tr)), lookback)
     if len(ds) < 2:
         logger.warning("_fit_gru_model: dataset too small (%d samples), skipping GRU fit", len(ds))
         return model
 
     val_split = max(lookback * 2, int(0.2 * len(ds)))
-    train_ds = SequenceDataset(X_tr[:-val_split], y_tr[:-val_split], lookback)
-    val_ds   = SequenceDataset(X_tr[len(X_tr) - val_split:], y_tr[len(y_tr) - val_split:], lookback)
+    X_val_arr = X_tr[len(X_tr) - val_split:]
+    y_val_arr = y_tr[len(y_tr) - val_split:]
+    train_ds = SequenceDataset(X_tr[:-val_split], y_tr[:-val_split], np.arange(len(X_tr) - val_split), lookback)
+    val_ds   = SequenceDataset(X_val_arr, y_val_arr, np.arange(len(X_val_arr)), lookback)
 
     if len(train_ds) == 0:
         logger.warning("_fit_gru_model: train_ds empty after val split, using full ds")
@@ -304,9 +306,9 @@ def _predict_gru(
         X_full = np.concatenate([context[-(lookback - 1):], X], axis=0)
         # labels are irrelevant; use zeros
         y_full = np.zeros(len(X_full), dtype=np.int32)
-        ds = SequenceDataset(X_full, y_full, lookback)
+        ds = SequenceDataset(X_full, y_full, np.arange(len(X_full)), lookback)
     else:
-        ds = SequenceDataset(X, np.zeros(len(X), dtype=np.int32), lookback)
+        ds = SequenceDataset(X, np.zeros(len(X), dtype=np.int32), np.arange(len(X)), lookback)
 
     if len(ds) == 0:
         return np.full(len(X), float("nan"))
