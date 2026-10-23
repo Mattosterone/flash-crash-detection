@@ -544,6 +544,113 @@ def _make_models() -> dict[str, Any]:
 
 
 # ======================================================================
+# Y* PRIMARY C SELECTION (PREREG.md item 2)
+# ======================================================================
+
+def _select_primary_c(
+    df_clean: pd.DataFrame,
+    events: pd.DatetimeIndex,
+) -> float:
+    """Select the primary Y* threshold c per PREREG.md item 2.
+
+    Rule: primary c = smallest c in YSTAR_C_VALUES whose EURUSD positive
+    rate <= YSTAR_RATE_THRESHOLD (30%).  For non-EURUSD markets, read the
+    primary c from the EURUSD experiments directory; fall back to computing
+    locally if that file is missing.
+
+    Saves:
+        experiments/ystar_rates.csv — columns: market, c, positive_rate
+        experiments/ystar_primary_c.json — {"primary_c": ..., "market": "..."}
+
+    Parameters
+    ----------
+    df_clean : pd.DataFrame
+        Full OHLCV dataframe (DatetimeIndex, columns include log_return, low, close).
+    events : pd.DatetimeIndex
+        CUSUM-detected event timestamps.
+
+    Returns
+    -------
+    float  The chosen primary c value.
+    """
+    c_values = config.YSTAR_C_VALUES
+    rates_path = config.EXPERIMENTS_DIR / "ystar_rates.csv"
+    primary_c_path = config.EXPERIMENTS_DIR / "ystar_primary_c.json"
+
+    # For non-EURUSD markets: try reading primary_c from EURUSD output first.
+    if config.MARKET != "EURUSD":
+        eurusd_pc_path = (
+            config.PROJECT_ROOT / "results"
+            / f"revision_{config.RUN_MODE}" / "EURUSD"
+            / "experiments" / "ystar_primary_c.json"
+        )
+        if eurusd_pc_path.exists():
+            try:
+                d = json.loads(eurusd_pc_path.read_text())
+                primary_c = float(d["primary_c"])
+                logger.info(
+                    "Primary c read from EURUSD result: c=%.1f", primary_c
+                )
+                # Still compute and save rates for this market
+                rows = []
+                for c in c_values:
+                    ys = y_star(df_clean, events, c=c)
+                    rate = float(ys.mean()) if len(ys) > 0 else float("nan")
+                    rows.append({"market": config.MARKET, "c": c, "positive_rate": rate})
+                    logger.info("Y* c=%.1f -> positive_rate=%.4f (market=%s)", c, rate, config.MARKET)
+                pd.DataFrame(rows).to_csv(rates_path, index=False)
+                logger.info("Y* rates saved -> %s", rates_path)
+                primary_c_path.write_text(
+                    json.dumps({"primary_c": primary_c, "market": config.MARKET}, indent=2)
+                )
+                return primary_c
+            except Exception as _e:
+                logger.warning(
+                    "Could not read EURUSD primary_c from %s (%s) — computing locally",
+                    eurusd_pc_path, _e,
+                )
+
+    # Compute Y* positive rate for each c value
+    rows = []
+    for c in c_values:
+        ys = y_star(df_clean, events, c=c)
+        rate = float(ys.mean()) if len(ys) > 0 else float("nan")
+        rows.append({"market": config.MARKET, "c": c, "positive_rate": rate})
+        logger.info("Y* c=%.1f -> positive_rate=%.4f (market=%s)", c, rate, config.MARKET)
+
+    rates_df = pd.DataFrame(rows)
+    rates_df.to_csv(rates_path, index=False)
+    logger.info("Y* rates saved -> %s", rates_path)
+
+    # Select primary c: smallest c with rate <= threshold
+    candidates = rates_df[
+        rates_df["positive_rate"].notna()
+        & (rates_df["positive_rate"] <= config.YSTAR_RATE_THRESHOLD)
+    ]
+    if len(candidates) > 0:
+        primary_c = float(candidates["c"].min())
+    else:
+        primary_c = float(rates_df["c"].max())
+        logger.warning(
+            "No c achieves positive_rate <= %.0f%% — using c=%.1f (largest available)",
+            config.YSTAR_RATE_THRESHOLD * 100,
+            primary_c,
+        )
+
+    achieved_rate = float(
+        rates_df.loc[rates_df["c"] == primary_c, "positive_rate"].iloc[0]
+    )
+    primary_c_path.write_text(
+        json.dumps({"primary_c": primary_c, "market": config.MARKET}, indent=2)
+    )
+    logger.info(
+        "Primary c = %.1f (rate=%.4f, threshold<=%.0f%%) -> %s",
+        primary_c, achieved_rate, config.YSTAR_RATE_THRESHOLD * 100, primary_c_path,
+    )
+    return primary_c
+
+
+# ======================================================================
 # E1–E3: LABEL VARIANT ABLATION
 # ======================================================================
 
@@ -586,16 +693,19 @@ def run_label_experiments_e1_e3(
     rows = []
     oof_by_variant: dict[str, dict[str, pd.DataFrame]] = {}
 
-    # Compute Y* once (drawdown-based alternative target)
-    logger.info("Computing Y* …")
-    ystar = y_star(df_clean, events)
+    # Select primary c per PREREG.md item 2 (must happen before any model sees labels)
+    primary_c = _select_primary_c(df_clean, events)
+
+    # Compute Y* with the primary c
+    logger.info("Computing Y* (c=%.1f) …", primary_c)
+    ystar = y_star(df_clean, events, c=primary_c)
     ystar_pos_rate = float(ystar.mean()) if len(ystar) > 0 else float("nan")
-    logger.info("Y* positive rate = %.4f (market=%s)", ystar_pos_rate, config.MARKET)
+    logger.info("Y* positive rate = %.4f (c=%.1f, market=%s)", ystar_pos_rate, primary_c, config.MARKET)
     if ystar_pos_rate > 0.5:
         logger.warning(
-            "WARNING: Y* positive rate %.4f > 50%% — Y* is meant to be a stress target; "
-            "consider increasing c (currently c=%.1f). Do NOT interpret tiny/light results.",
-            ystar_pos_rate, 2.0,
+            "WARNING: Y* positive rate %.4f > 50%% (c=%.1f). "
+            "In tiny/light mode this is expected. Do NOT interpret these numbers.",
+            ystar_pos_rate, primary_c,
         )
 
     # Cache A1 labels to use for A5 target rate
@@ -772,6 +882,47 @@ def run_label_experiments_e1_e3(
         diff_path = config.EXPERIMENTS_DIR / "e1_e3_bootstrap_diffs.csv"
         diff_df.to_csv(diff_path, index=False)
         logger.info("Bootstrap diffs saved -> %s", diff_path)
+
+    # ── Y* metrics for every preregistered c → ystar_all_c.csv ──────────────
+    logger.info("Computing Y* metrics for all c values (ystar_all_c.csv) …")
+    all_c_rows: list[dict] = []
+    for c_val in config.YSTAR_C_VALUES:
+        ystar_c = y_star(df_clean, events, c=c_val)
+        for variant_id, model_oofs in oof_by_variant.items():
+            for model_name, oof_df in model_oofs.items():
+                oof_reset = oof_df.reset_index()
+                if "event_time" not in oof_reset.columns:
+                    oof_reset["event_time"] = oof_df.index
+                thr_c = float(oof_reset["threshold"].median())
+                ystar_c_aligned = _align_ystar(ystar_c, oof_reset["event_time"].values)
+                valid_c = ystar_c_aligned.dropna()
+                roc_auc_c = float("nan")
+                mcc_c = float("nan")
+                if len(valid_c) >= 10:
+                    try:
+                        proba_c = oof_reset.set_index("event_time").loc[
+                            valid_c.index, "proba"
+                        ].values
+                        pm_c = prevalence_metrics(
+                            valid_c.values.astype(int), proba_c, thr_c
+                        )
+                        roc_auc_c = pm_c.get("roc_auc", float("nan"))
+                        pred_c = (proba_c >= thr_c).astype(int)
+                        mcc_c = float(matthews_corrcoef(valid_c.values.astype(int), pred_c))
+                    except Exception as _e_c:
+                        logger.debug("ystar_all_c: c=%.1f %s/%s error: %s", c_val, variant_id, model_name, _e_c)
+                all_c_rows.append({
+                    "c":             c_val,
+                    "variant_id":    variant_id,
+                    "model":         model_name,
+                    "roc_auc_ystar": roc_auc_c,
+                    "mcc_ystar":     mcc_c,
+                    "n_valid":       len(valid_c),
+                })
+    all_c_df = pd.DataFrame(all_c_rows)
+    all_c_path = config.EXPERIMENTS_DIR / "ystar_all_c.csv"
+    all_c_df.to_csv(all_c_path, index=False)
+    logger.info("Y* all-c metrics saved -> %s", all_c_path)
 
     return summary_df
 

@@ -185,17 +185,41 @@ for model_name, pkl_file in model_files.items():
     except Exception as e:
         print(f"  ⚠ {model_name} failed: {e}")
 
-# DL feature attributions: load from interpretability.py output if available
-ig_path = config.TABLES_DIR / "table6_dl_ig.csv"
-if ig_path.exists():
-    ig_df = pd.read_csv(ig_path)
-    table6_rows.append(ig_df)
-    print(f"  DL IG: loaded from {ig_path}")
-else:
-    logger.warning(
-        "DL IG file not found (%s). Run interpretability.py (P5) to populate Table 6 DL rows.",
-        ig_path,
+# DL feature attributions: try actual interpretability.py output files
+_IG_CANDIDATES = [
+    # Priority 1: best-DL-model IG from run_interpretability_analysis
+    (config.TABLES_DIR / "ig_feature_importance.csv",        "mean_abs_ig",    "GRU-IG"),
+    # Priority 2: signed GRU IG from run_e8_analysis
+    (config.TABLES_DIR / "ig_signed_importance_gru.csv",     "signed_mean_ig", "GRU"),
+]
+_ig_loaded = False
+for _ig_path, _ig_col, _model_label in _IG_CANDIDATES:
+    if _ig_path.exists():
+        try:
+            ig_df = pd.read_csv(_ig_path)
+            if _ig_col not in ig_df.columns:
+                raise ValueError(f"Expected column {_ig_col!r} not in {_ig_path.name}")
+            ig_df = ig_df.rename(columns={_ig_col: "importance"})
+            ig_df["model"] = _model_label
+            if "rank" not in ig_df.columns:
+                ig_df = ig_df.sort_values("importance", key=abs, ascending=False).reset_index(drop=True)
+                ig_df["rank"] = np.arange(1, len(ig_df) + 1)
+            table6_rows.append(ig_df[["rank", "feature", "importance", "model"]].head(5))
+            print(f"  DL IG: loaded from {_ig_path.name} (model={_model_label})")
+            _ig_loaded = True
+            break
+        except Exception as _e:
+            logger.warning("Failed to load DL IG from %s: %s", _ig_path.name, _e)
+
+if not _ig_loaded:
+    from src.utils import append_failure
+    append_failure(
+        "final",
+        "table6_dl_ig",
+        f"No IG output found. Checked: ig_feature_importance.csv, ig_signed_importance_gru.csv. "
+        "Run interpretability phase to populate Table 6 DL rows.",
     )
+    logger.warning("Table 6 DL rows missing — recorded in FAILURES.csv")
 
 if table6_rows:
     table6 = pd.concat(table6_rows, ignore_index=True)

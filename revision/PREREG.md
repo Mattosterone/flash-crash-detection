@@ -1,7 +1,7 @@
 # PREREG.md — กำหนดก่อนดูผล full run (commit ไฟล์นี้ก่อนส่ง job HPC)
 
 1. Primary configuration ของตารางหลัก = A1 (adaptive ตามที่รันจริงใน submitted v1). A2 (ตาม paper เดิม) และ E4 รายงานเป็น sensitivity
-2. Y* (target กลาง): drawdown ภายใน 60 bars ใช้ low ≤ −c·σ60 โดย c = 2.0 และ σ60 = std ของ log return 60 bars ย้อนหลัง 5 วัน. Robustness: Y*_bps = −15 bps
+2. Y* (target กลาง): drawdown ภายใน 60 bars ใช้ low ≤ −c·σ60 โดยคำนวณ c ∈ {2.0, 2.5, 3.0, 3.5, 4.0}; c หลัก = ค่า c ที่เล็กที่สุดที่ทำให้ Y* positive rate บน full data ของ EUR/USD ≤ 30% (เลือกจาก rate อย่างเดียว ก่อนดูผลโมเดล; ใช้ c เดียวกันกับ ETH/USD) — แก้ 23 ต.ค. เพราะ tiny run ได้ rate 60–69% ที่ c = 2.0 และ σ60 = std ของ log return 60 bars ย้อนหลัง 5 วัน. Robustness: Y*_bps = −15 bps
 3. Metric หลักของ RQ1: MCC, normalized AP (nap) และ ROC-AUC บน Y* · metric รอง: pr_lift, BSS
 4. Decision rule:
    - Scenario A: ΔMCC และ ΔROC-AUC(Y*) ของ A1 − A5 มี 95% CI ไม่คร่อม 0 และ A1 ชนะ A3 (placebo) ใน ≥ 70% ของ configs E4

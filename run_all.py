@@ -155,6 +155,15 @@ def write_manifest(t_start: float) -> None:
         except Exception:
             counts[name] = None
 
+    # Read primary Y* c if selected by label_experiments
+    ystar_primary_c = None
+    try:
+        _pc_path = config.EXPERIMENTS_DIR / "ystar_primary_c.json"
+        if _pc_path.exists():
+            ystar_primary_c = json.loads(_pc_path.read_text()).get("primary_c")
+    except Exception:
+        pass
+
     manifest = {
         "run_mode": config.RUN_MODE,
         "market": config.MARKET,
@@ -164,6 +173,7 @@ def write_manifest(t_start: float) -> None:
         "timestamp": datetime.datetime.utcnow().isoformat() + "Z",
         "wall_seconds": round(time.time() - t_start, 1),
         "data_counts": counts,
+        "ystar_primary_c": ystar_primary_c,
         "config": {
             "SAMPLE_ROWS": config.SAMPLE_ROWS,
             "CUSUM_THRESHOLD_MULTIPLIER": config.CUSUM_THRESHOLD_MULTIPLIER,

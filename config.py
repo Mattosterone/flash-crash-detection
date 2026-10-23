@@ -409,6 +409,14 @@ E4_LAMBDA_SETS: dict = {
 E4_WINDOW_VALUES: list = [100, 480, 1440]
 
 # ======================================================================
+# Y* TARGET CONFIGURATION (PREREG.md item 2)
+# ======================================================================
+# c values to sweep when selecting the primary Y* threshold
+YSTAR_C_VALUES: list = [2.0, 2.5, 3.0, 3.5, 4.0]
+# Primary c = smallest c whose EURUSD positive rate <= this threshold
+YSTAR_RATE_THRESHOLD: float = 0.30
+
+# ======================================================================
 # LOGISTIC REGRESSION PARAMETERS
 # ======================================================================
 LOGREG_PARAMS: dict = {
