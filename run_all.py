@@ -267,6 +267,34 @@ def run_phase(name: str) -> bool:
             name.upper(), elapsed,
         )
         return False
+
+    # Check for silent failures logged to FAILURES.csv
+    failures_csv = config.FAILURES_CSV
+    if failures_csv.exists():
+        import csv as _csv
+        try:
+            with open(failures_csv) as _f:
+                rows = list(_csv.DictReader(_f))
+            phase_failures = [r for r in rows if r.get("phase", "").startswith(name)]
+            if phase_failures:
+                logger.error(
+                    "Phase %s: %d silent failure(s) logged to FAILURES.csv",
+                    name, len(phase_failures),
+                )
+                for fr in phase_failures[:5]:
+                    logger.error(
+                        "  FAILURE: item=%s error=%s",
+                        fr.get("item"), fr.get("error", "")[:100],
+                    )
+                if config.LIGHTWEIGHT_MODE:
+                    logger.error(
+                        "Phase %s: returning False due to FAILURES.csv entries in light/tiny mode",
+                        name,
+                    )
+                    return False
+        except Exception:
+            pass
+
     logger.info("Phase %s finished in %s", name.upper(), elapsed)
     return True
 
@@ -326,6 +354,12 @@ def main() -> None:
         logger.warning("LIGHTWEIGHT MODE — outputs tagged _LIGHT, not for paper")
 
     set_reproducibility(config.RANDOM_SEED)
+
+    # Reset FAILURES.csv at the start of every run so stale entries from
+    # a previous invocation don't pollute the current phase check.
+    if config.FAILURES_CSV.exists():
+        config.FAILURES_CSV.unlink()
+        logger.info("Cleared stale FAILURES.csv from previous run.")
 
     # Determine which phases to run
     if args.only:

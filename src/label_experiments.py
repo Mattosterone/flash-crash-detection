@@ -52,6 +52,33 @@ logger = setup_logging(__name__)
 
 
 # ======================================================================
+# HELPERS
+# ======================================================================
+
+def _align_ystar(ystar: pd.Series, event_times) -> pd.Series:
+    """Reindex y_star to event_times, normalising timezone first.
+
+    Parameters
+    ----------
+    ystar : pd.Series
+        The Y* target series (may be tz-aware UTC).
+    event_times : array-like
+        Event timestamps to reindex to (may be tz-naive).
+
+    Returns
+    -------
+    pd.Series
+        y_star reindexed to event_times, NaN where no match.
+    """
+    idx = pd.DatetimeIndex(event_times)
+    if ystar.index.tz is not None and idx.tz is None:
+        idx = idx.tz_localize(ystar.index.tz)
+    elif ystar.index.tz is None and idx.tz is not None:
+        idx = idx.tz_localize(None)
+    return ystar.reindex(idx)
+
+
+# ======================================================================
 # VARIANT LABEL COMPUTATION
 # ======================================================================
 
@@ -562,6 +589,14 @@ def run_label_experiments_e1_e3(
     # Compute Y* once (drawdown-based alternative target)
     logger.info("Computing Y* …")
     ystar = y_star(df_clean, events)
+    ystar_pos_rate = float(ystar.mean()) if len(ystar) > 0 else float("nan")
+    logger.info("Y* positive rate = %.4f (market=%s)", ystar_pos_rate, config.MARKET)
+    if ystar_pos_rate > 0.5:
+        logger.warning(
+            "WARNING: Y* positive rate %.4f > 50%% — Y* is meant to be a stress target; "
+            "consider increasing c (currently c=%.1f). Do NOT interpret tiny/light results.",
+            ystar_pos_rate, 2.0,
+        )
 
     # Cache A1 labels to use for A5 target rate
     a1_labels_cache = None
@@ -643,11 +678,14 @@ def run_label_experiments_e1_e3(
 
             # ── Evaluate on Y* ────────────────────────────────────────
             common_ystar = oof["event_time"].values
-            ystar_aligned = ystar.reindex(pd.DatetimeIndex(common_ystar))
+            ystar_aligned = _align_ystar(ystar, common_ystar)
             valid_ystar = ystar_aligned.dropna()
 
             pr_auc_ystar = float("nan")
             mcc_ystar = float("nan")
+            roc_auc_ystar = float("nan")
+            nap_ystar = float("nan")
+            prevalence_ystar = float("nan")
             if len(valid_ystar) >= 10:
                 proba_sub = oof.set_index("event_time").loc[valid_ystar.index, "proba"].values
                 pr_auc_ystar = float(average_precision_score(
@@ -655,6 +693,10 @@ def run_label_experiments_e1_e3(
                 ))
                 pred_sub = (proba_sub >= thr_median).astype(int)
                 mcc_ystar = float(matthews_corrcoef(valid_ystar.values.astype(int), pred_sub))
+                pm_ystar = prevalence_metrics(valid_ystar.values.astype(int), proba_sub, thr_median)
+                roc_auc_ystar = pm_ystar.get("roc_auc", float("nan"))
+                nap_ystar = pm_ystar.get("nap", float("nan"))
+                prevalence_ystar = pm_ystar.get("prevalence", float("nan"))
 
             row = {
                 "variant_id": variant_id,
@@ -664,6 +706,9 @@ def run_label_experiments_e1_e3(
                 **{f"own_{k}": v for k, v in pm.items()},
                 "pr_auc_ystar": pr_auc_ystar,
                 "mcc_ystar": mcc_ystar,
+                "roc_auc_ystar": roc_auc_ystar,
+                "nap_ystar": nap_ystar,
+                "prevalence_ystar": prevalence_ystar,
                 **{f"{k}_mean": result["mean_metrics"][k] for k in config.EVAL_METRICS},
                 **{f"{k}_std":  result["std_metrics"][k]  for k in config.EVAL_METRICS},
                 "description": variant_cfg["description"],
@@ -837,10 +882,18 @@ def run_e4_grid(
     pd.DataFrame
         One row per (config_hash, model) with metrics.
     """
-    from src.cusum import cusum_filter as _cusum_detect  # for m-variation
+    from src.cusum import cusum_filter as _cusum_detect, compute_ewm_volatility as _compute_ewm_vol  # for m-variation
 
     close = df_clean["close"]
     ystar_series = y_star(df_clean, events)
+    ystar_pos_rate = float(ystar_series.mean()) if len(ystar_series) > 0 else float("nan")
+    logger.info("Y* positive rate = %.4f (market=%s)", ystar_pos_rate, config.MARKET)
+    if ystar_pos_rate > 0.5:
+        logger.warning(
+            "WARNING: Y* positive rate %.4f > 50%% — Y* is meant to be a stress target; "
+            "consider increasing c (currently c=%.1f). Do NOT interpret tiny/light results.",
+            ystar_pos_rate, 2.0,
+        )
 
     grid_configs = _build_e4_configs(light_mode=config.LIGHTWEIGHT_MODE)
     logger.info("E4 grid: %d configs", len(grid_configs))
@@ -870,13 +923,17 @@ def run_e4_grid(
         # ── Determine events for this m value ──────────────────────────
         if cfg["m"] != config.CUSUM_THRESHOLD_MULTIPLIER:
             try:
+                _log_ret = df_clean["log_return"].dropna()
+                _ewm_vol = _compute_ewm_vol(_log_ret, span=config.CUSUM_LOOKBACK)
                 events_m = _cusum_detect(
-                    df_clean["log_return"].dropna(),
-                    threshold_multiplier=cfg["m"],
+                    _log_ret,
+                    threshold=_ewm_vol * cfg["m"],
                 )
                 logger.info("E4: m=%.1f → %d events", cfg["m"], len(events_m))
             except Exception as e:
                 logger.warning("E4: CUSUM with m=%.1f failed: %s", cfg["m"], e)
+                from src.utils import append_failure
+                append_failure("label_experiments_e4", f"cusum_m={cfg['m']}", str(e))
                 continue
         else:
             events_m = events
@@ -900,6 +957,8 @@ def run_e4_grid(
             )
         except Exception as e:
             logger.warning("E4 config %s labeling failed: %s", cfg_hash, e)
+            from src.utils import append_failure
+            append_failure("label_experiments_e4", f"labeling_{cfg_hash}", str(e))
             continue
 
         if len(labels) < 50:
@@ -933,7 +992,7 @@ def run_e4_grid(
         )
 
         # Evaluate on Y* (reindex to events_m)
-        ystar_e = ystar_series.reindex(y_e.index)
+        ystar_e = _align_ystar(ystar_series, y_e.index)
         valid_mask = ystar_e.notna()
         pr_auc_ystar = float("nan")
         mcc_ystar = float("nan")
@@ -1016,12 +1075,17 @@ def run_e4_grid(
                 events_m = events
                 if cfg["m"] != config.CUSUM_THRESHOLD_MULTIPLIER:
                     try:
-                        from src.cusum import cusum_filter as _cusum_detect
-                        events_m = _cusum_detect(
-                            df_clean["log_return"].dropna(),
-                            threshold_multiplier=cfg["m"],
+                        from src.cusum import cusum_filter as _cusum_detect_xgb
+                        from src.cusum import compute_ewm_volatility as _compute_ewm_vol_xgb
+                        _log_ret_xgb = df_clean["log_return"].dropna()
+                        _ewm_vol_xgb = _compute_ewm_vol_xgb(_log_ret_xgb, span=config.CUSUM_LOOKBACK)
+                        events_m = _cusum_detect_xgb(
+                            _log_ret_xgb,
+                            threshold=_ewm_vol_xgb * cfg["m"],
                         )
-                    except Exception:
+                    except Exception as _e_cusum_xgb:
+                        from src.utils import append_failure
+                        append_failure("label_experiments_e4", f"cusum_m={cfg['m']}_xgb", str(_e_cusum_xgb))
                         continue
                 adaptive_variant_cfg = {
                     "mode": "adaptive",
@@ -1054,7 +1118,7 @@ def run_e4_grid(
                 label_variant=f"e4_{cfg_hash}",
             )
 
-            ystar_e = ystar_series.reindex(y_e.index)
+            ystar_e = _align_ystar(ystar_series, y_e.index)
             valid_mask = ystar_e.notna()
             pr_auc_ystar = float("nan")
             if valid_mask.sum() >= 10:

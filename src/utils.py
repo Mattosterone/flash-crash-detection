@@ -324,3 +324,27 @@ def load_result(
     logger = logging.getLogger(__name__)
     logger.info("Loaded %s ← %s  (shape=%s)", name, path, df.shape)
     return df
+
+
+def append_failure(phase: str, item: str, error: str) -> None:
+    """Append one row to FAILURES.csv for the current run.
+
+    Parameters
+    ----------
+    phase : str
+        Name of the pipeline phase that encountered the failure.
+    item : str
+        Identifier for the specific config / item that failed.
+    error : str
+        Error message (truncated to 500 chars).
+    """
+    import csv
+    import config as _cfg
+    path = _cfg.FAILURES_CSV
+    path.parent.mkdir(parents=True, exist_ok=True)
+    is_new = not path.exists()
+    with open(path, "a", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=["phase", "item", "error"])
+        if is_new:
+            w.writeheader()
+        w.writerow({"phase": phase, "item": str(item)[:200], "error": str(error)[:500]})

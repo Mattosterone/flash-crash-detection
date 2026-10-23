@@ -364,7 +364,8 @@ def _run_gru_cv_e10(
             rnn_type="GRU",
         ).to(device)
 
-        ds_tr = SequenceDataset(X_tr_sc, y_tr, lookback)
+        vi_tr = np.arange(len(y_tr))
+        ds_tr = SequenceDataset(X_tr_sc, y_tr, vi_tr, lookback)
         if len(ds_tr) < 2:
             continue
 
@@ -386,7 +387,7 @@ def _run_gru_cv_e10(
                 optimizer.zero_grad()
                 out = model(Xb).squeeze(-1)
                 out_logit = torch.log(out / (1 - out + 1e-8) + 1e-8)
-                loss = criterion(out_logit, yb.float())
+                loss = criterion(out_logit, yb.squeeze(-1).float())
                 loss.backward()
                 torch.nn.utils.clip_grad_norm_(model.parameters(), config.DL_GRAD_CLIP)
                 optimizer.step()
@@ -396,7 +397,8 @@ def _run_gru_cv_e10(
         context = X_tr_sc[-(lookback - 1):]
         X_full = np.concatenate([context, X_te_sc], axis=0) if len(context) > 0 else X_te_sc
         y_full_fake = np.zeros(len(X_full), dtype=np.int32)
-        ds_te = SequenceDataset(X_full, y_full_fake, lookback)
+        vi_te = np.arange(len(y_full_fake))
+        ds_te = SequenceDataset(X_full, y_full_fake, vi_te, lookback)
         if len(ds_te) == 0:
             continue
 
@@ -420,7 +422,7 @@ def _run_gru_cv_e10(
         # Threshold from training window
         from sklearn.metrics import f1_score
         train_proba = []
-        ds_tr_pred = SequenceDataset(X_tr_sc, y_tr, lookback)
+        ds_tr_pred = SequenceDataset(X_tr_sc, y_tr, vi_tr, lookback)
         tr_loader = torch.utils.data.DataLoader(
             ds_tr_pred, batch_size=config.DL_BATCH_SIZE, shuffle=False
         )

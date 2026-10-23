@@ -15,7 +15,7 @@
 #   bash scripts/tiny_test.sh
 #   PYTHON=python3.11 bash scripts/tiny_test.sh
 
-PYTHON="${PYTHON:-python3}"
+PYTHON="${PYTHON:-python}"
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 
 PHASES=(
@@ -70,13 +70,51 @@ check_outputs() {
             check_file "$oof_dir/oof_tcn_A1.parquet"
             ;;
         label_experiments)
+            check_file "$exp_dir/e1_e3_summary.csv"
             check_file "$exp_dir/e4_summary.csv"
+            # Check e1_e3_summary has non-NaN pr_auc_ystar
+            if [ -f "$exp_dir/e1_e3_summary.csv" ]; then
+                nan_count=$("$PYTHON" -c "
+import pandas as pd, sys
+df = pd.read_csv('$exp_dir/e1_e3_summary.csv')
+if 'pr_auc_ystar' in df.columns:
+    print(df['pr_auc_ystar'].isna().all())
+else:
+    print('MISSING')
+" 2>/dev/null)
+                if [ "$nan_count" = "True" ] || [ "$nan_count" = "MISSING" ]; then
+                    printf '  %sBAD%s pr_auc_ystar all-NaN or missing in %s\n' "$YELLOW" "$RESET" "$exp_dir/e1_e3_summary.csv"
+                    ok=1
+                fi
+            fi
+            # Check FAILURES.csv is empty
+            failures_csv="$res_dir/FAILURES.csv"
+            if [ -f "$failures_csv" ]; then
+                fail_count=$(tail -n +2 "$failures_csv" | wc -l | tr -d ' ')
+                if [ "$fail_count" -gt 0 ]; then
+                    printf '  %sBAD%s FAILURES.csv has %s entries\n' "$YELLOW" "$RESET" "$fail_count"
+                    ok=1
+                fi
+            fi
             ;;
         walk_forward)
             check_file "$tab_dir/e7_monthly_metrics_TINY.csv"
             ;;
         market_transfer)
             check_file "$tab_dir/e10_market_transfer_TINY.csv"
+            # Check DL rows exist
+            if [ -f "$tab_dir/e10_market_transfer_TINY.csv" ]; then
+                dl_rows=$("$PYTHON" -c "
+import pandas as pd
+df = pd.read_csv('$tab_dir/e10_market_transfer_TINY.csv')
+dl = df[df['model'].isin(['gru'])] if 'model' in df.columns else pd.DataFrame()
+print(len(dl))
+" 2>/dev/null)
+                if [ "$dl_rows" = "0" ] || [ -z "$dl_rows" ]; then
+                    printf '  %sBAD%s no GRU rows in e10_market_transfer_TINY.csv\n' "$YELLOW" "$RESET"
+                    ok=1
+                fi
+            fi
             ;;
         final)
             check_file "$tab_dir/table1_dataset_summary_TINY.csv"

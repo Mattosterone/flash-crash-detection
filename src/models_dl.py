@@ -1293,6 +1293,34 @@ def _build_table3_dl(all_results: dict[str, dict]) -> pd.DataFrame:
 
 
 # ======================================================================
+# PUBLIC HELPERS
+# ======================================================================
+
+def _get_class_weights_tensor(
+    y: "np.ndarray",
+    device: "torch.device",
+) -> "torch.Tensor":
+    """Return BCEWithLogitsLoss pos_weight tensor from a binary label array.
+
+    Parameters
+    ----------
+    y : np.ndarray
+        Integer labels (0/1).
+    device : torch.device
+        Target device for the tensor.
+
+    Returns
+    -------
+    torch.Tensor
+        Shape (1,), value = n_neg / n_pos (or 1.0 if no positives).
+    """
+    n_pos = int((y == 1).sum())
+    n_neg = int((y == 0).sum())
+    pos_w = float(n_neg) / n_pos if n_pos > 0 else 1.0
+    return torch.tensor([pos_w], dtype=torch.float32, device=device)
+
+
+# ======================================================================
 # ENTRY POINT — run from project root
 # ======================================================================
 

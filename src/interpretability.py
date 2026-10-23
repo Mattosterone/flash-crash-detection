@@ -210,9 +210,13 @@ def integrated_gradients_analysis(
     """
     try:
         from captum.attr import IntegratedGradients
-    except ImportError:
+    except ImportError as _imp_err:
+        if not config.LIGHTWEIGHT_MODE:  # full mode = hard error
+            raise RuntimeError(
+                "captum is required in full mode. Install with: pip install captum"
+            ) from _imp_err
         logger.warning(
-            "captum not installed — skipping Integrated Gradients analysis. "
+            "captum not installed — skipping IG in light/tiny mode. "
             "Install with: pip install captum"
         )
         return {
@@ -794,6 +798,15 @@ def signed_ig_summary(attributions: np.ndarray) -> dict:
     feature_names = config.FEATURE_NAMES
     n_seq, lookback, n_feat = attributions.shape
 
+    if n_seq == 0:
+        feat_df = pd.DataFrame({
+            "feature":        feature_names,
+            "signed_mean_ig": [float("nan")] * len(feature_names),
+            "rank":           range(1, len(feature_names) + 1),
+        })
+        temp_df = pd.DataFrame({"timestep": [], "signed_mean_ig": []})
+        return {"signed_feature_mean": feat_df, "signed_temporal_mean": temp_df}
+
     # Signed mean per feature: average over sequences and time
     signed_feat = attributions.mean(axis=(0, 1))   # (n_feat,)
 
@@ -837,6 +850,10 @@ def plot_ig_heatmap(
 
     feature_names = config.FEATURE_NAMES
     n_seq, lookback, n_feat = attributions.shape
+
+    if n_seq == 0:
+        logger.warning("plot_ig_heatmap: empty attributions array — skipping heatmap")
+        return
 
     # Mean over sequences: (lookback, n_features) -> transpose to (n_features, lookback)
     heat = attributions.mean(axis=0).T   # (n_features, lookback)
