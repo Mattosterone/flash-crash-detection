@@ -285,6 +285,39 @@ class TestYStar:
             f"Expected rate(c=1) >= rate(c=5): {rate_tight:.4f} vs {rate_wide:.4f}"
         )
 
+    def test_gaussian_walk_rate_at_c2(self) -> None:
+        """On a Gaussian random walk, Y* positive rate at c=2 must be 5–20%.
+
+        With the √H scaling in _compute_sigma60 the threshold −c·σ_H is
+        commensurate with the horizon-bar drawdown.  Without that fix the
+        threshold would be √60 ≈ 7.7× too tight, inflating the rate above 50%.
+        """
+        rng = np.random.default_rng(123)
+        n = 3000
+        sigma1 = 0.0002
+        log_ret = rng.normal(0, sigma1, n)
+        log_ret[0] = 0.0
+        close = np.exp(np.cumsum(log_ret)) * 1.10
+        # Low prices slightly below close (realistic bar spread)
+        lo = close * (1.0 - np.abs(rng.normal(0, sigma1 * 0.5, n)))
+        idx = pd.date_range("2024-01-01", periods=n, freq="1min", tz="UTC")
+        df = pd.DataFrame({
+            "open":       close,
+            "high":       close,
+            "low":        lo,
+            "close":      close,
+            "volume":     np.ones(n) * 1_000,
+            "log_return": log_ret,
+        }, index=idx)
+        # Use events well after bar 60 so min_periods=60 is satisfied
+        events = df.index[200::20]
+        labels = y_star(df, events, horizon=60, c=2.0)
+        rate = float(labels.mean())
+        assert 0.05 <= rate <= 0.20, (
+            f"Y* positive rate at c=2 = {rate:.4f}; expected [0.05, 0.20] "
+            "on Gaussian random walk (σ₆₀ = √60 × σ₁ fix required)"
+        )
+
 
 class TestYStarBps:
 

@@ -43,9 +43,18 @@ _SIGMA60_LOOKBACK_DAYS: int = 5      # rolling window for σ60 (calendar days)
 # INTERNAL HELPERS
 # ======================================================================
 
-def _compute_sigma60(df_clean: pd.DataFrame) -> pd.Series:
-    """Rolling 1-bar log-return std over the past 5 calendar days, using
-    only past observations (past-only, no look-ahead).
+def _compute_sigma60(df_clean: pd.DataFrame, horizon: int = 60) -> pd.Series:
+    """Rolling horizon-bar log-return volatility over the past 5 calendar days,
+    using only past observations (past-only, no look-ahead).
+
+    Returns √horizon × σ₁, where σ₁ is the rolling 1-bar log-return standard
+    deviation.  This scales the per-bar std to the *horizon-bar* standard
+    deviation so that the drawdown threshold −c·σ_horizon is directly
+    comparable to a price move over *horizon* bars.
+
+    Without this √horizon scaling the threshold is far too small (by a factor
+    of √60 ≈ 7.7 for the default 60-bar horizon), causing the Y* positive
+    rate to be spuriously high (60–70 % instead of the calibrated 5–20 %).
 
     The index of the returned series matches df_clean.index.
     Uses a minimum of 60 observations to suppress noise in sparse windows.
@@ -55,10 +64,16 @@ def _compute_sigma60(df_clean: pd.DataFrame) -> pd.Series:
     df_clean : pd.DataFrame
         Cleaned OHLCV dataframe with a DatetimeIndex (1-min bars).
         Must contain column 'log_return'.
+    horizon : int
+        Number of bars in the forward-looking window (default 60 for σ₆₀).
+        Must match the *horizon* argument passed to y_star so the threshold
+        is properly calibrated.
 
     Returns
     -------
-    pd.Series  Sigma-60 values indexed like df_clean.
+    pd.Series
+        Estimated σ_horizon values (√horizon × σ₁), indexed like df_clean.
+        Past-only: each value at time t uses only bars before t.
     """
     if "log_return" not in df_clean.columns:
         raise KeyError("df_clean must contain a 'log_return' column")
@@ -67,12 +82,13 @@ def _compute_sigma60(df_clean: pd.DataFrame) -> pd.Series:
     # where volume may be near zero but bars still exist).
     window = _SIGMA60_LOOKBACK_DAYS * 1440
 
-    sigma60 = (
+    sigma1 = (
         df_clean["log_return"]
         .rolling(window=window, min_periods=60)
         .std()
     )
-    return sigma60
+    # Scale 1-bar vol to horizon-bar vol: σ_H = √H × σ₁  (i.i.d. assumption)
+    return sigma1 * np.sqrt(horizon)
 
 
 # ======================================================================
@@ -87,10 +103,14 @@ def y_star(
 ) -> pd.Series:
     """Compute the primary alternative target Y*.
 
-    Y*[t] = 1  iff  min_{s=t+1}^{t+H} low[s] / close[t]  −  1  ≤  −c · σ60[t]
+    Y*[t] = 1  iff  min_{s=t+1}^{t+H} low[s] / close[t]  −  1  ≤  −c · σ_H[t]
 
-    where σ60[t] is the rolling std of 1-bar log returns over the past 5
-    calendar days at time t, computed using only past data.
+    where σ_H[t] = √H × σ₁[t] is the estimated horizon-bar log-return
+    standard deviation at time t, σ₁[t] is the rolling 1-bar log-return std
+    over the past 5 calendar days, and H = *horizon* bars.  The √H scaling
+    makes the threshold commensurate with the *horizon*-bar drawdown (PREREG
+    item 2, corrected 2026-10-23: old code omitted √H, making the threshold
+    too small by a factor of √60 ≈ 7.7 and inflating positive rates to 60–70%).
 
     Parameters
     ----------
@@ -114,7 +134,7 @@ def y_star(
     if "low" not in df_clean.columns or "close" not in df_clean.columns:
         raise KeyError("df_clean must contain 'low' and 'close' columns")
 
-    sigma60 = _compute_sigma60(df_clean)
+    sigma60 = _compute_sigma60(df_clean, horizon=horizon)
 
     close_vals = df_clean["close"].values
     low_vals   = df_clean["low"].values
