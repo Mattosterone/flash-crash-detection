@@ -1310,6 +1310,268 @@ def run_e4_grid(
 
 
 # ======================================================================
+# Y* SANITY CHECK (P7)
+# ======================================================================
+
+def run_ystar_sanity(
+    df_clean: pd.DataFrame,
+    events: pd.DatetimeIndex,
+    X: pd.DataFrame,
+    primary_c: float = 2.0,
+) -> pd.DataFrame:
+    """Sanity-check OOF predictions against the Y* target.
+
+    For every OOF parquet in config.OOF_DIR (produced by E1–E3):
+
+    1. Join OOF event_time → Y* and log the match rate.
+       Logs a WARNING if match rate < 100% (tz or index mismatch).
+
+    2. Compute ROC-AUC of four scores against Y*:
+       (a) model_proba   — the raw model probability
+       (b) one_minus_p   — 1 − model_proba (flip test)
+       (c) y_tbm         — the TBM label y as a numeric score (0/1)
+       (d) vol_score     — the 'volatility' feature at the event time
+
+    3. If (a) < 0.5 while (c) or (d) > 0.5 for a row, this indicates
+       that the model found real signal but the probabilities are
+       inverted w.r.t. Y* — the function logs a detailed investigation
+       (event_time range, tz difference, row-order check) BEFORE
+       suggesting any fix.
+
+    Results are saved to ``config.EXPERIMENTS_DIR / "ystar_sanity.csv"``
+    and returned as a DataFrame.
+
+    Parameters
+    ----------
+    df_clean : pd.DataFrame
+        Full OHLCV bar data (DatetimeIndex, columns include log_return, low, close).
+    events : pd.DatetimeIndex
+        CUSUM-detected event timestamps.
+    X : pd.DataFrame
+        Feature matrix indexed by event_time (must contain 'volatility').
+    primary_c : float
+        Y* drawdown threshold in σ units (from PREREG.md).
+
+    Returns
+    -------
+    pd.DataFrame  One row per (oof_file, model, variant_id) with ROC-AUC columns.
+    """
+    from pathlib import Path
+    from sklearn.metrics import roc_auc_score
+
+    logger.info("=" * 60)
+    logger.info("Y* SANITY CHECK | market=%s  c=%.1f", config.MARKET, primary_c)
+
+    # ── Compute Y* ───────────────────────────────────────────────────────────
+    ystar = y_star(df_clean, events, c=primary_c)
+    ystar_pos_rate = float(ystar.mean()) if len(ystar) > 0 else float("nan")
+    logger.info("Y* positive rate = %.4f  (n=%d)", ystar_pos_rate, len(ystar))
+    if ystar_pos_rate > 0.5:
+        logger.warning(
+            "Y* positive rate %.4f > 50%% — Y* is intended as a stress target; "
+            "c=%.1f may be too small for this market/mode.",
+            ystar_pos_rate, primary_c,
+        )
+
+    # ── Discover OOF files (E1–E3 variants; skip E4 grid OOFs) ─────────────
+    oof_dir: Path = config.OOF_DIR
+    oof_files = sorted(oof_dir.glob("oof_*_A*.parquet"))  # e.g. oof_lgbm_A0.parquet
+    if not oof_files:
+        logger.warning("No OOF files found in %s — run E1-E3 first.", oof_dir)
+        return pd.DataFrame()
+
+    logger.info("Found %d OOF files in %s", len(oof_files), oof_dir)
+
+    rows = []
+    for oof_path in oof_files:
+        stem = oof_path.stem  # e.g. "oof_lgbm_A0"
+        parts = stem.split("_")
+        if len(parts) < 3:
+            continue
+        model_name   = parts[1]
+        variant_id   = "_".join(parts[2:])  # handles "A0", "A1", etc.
+
+        try:
+            oof_df = pd.read_parquet(oof_path)
+        except Exception as exc:
+            logger.warning("Could not load %s: %s", oof_path, exc)
+            continue
+
+        # ── Normalise event_time index ────────────────────────────────────────
+        oof_df = oof_df.reset_index()
+        # The index column may be named 'event_time' or 'index'
+        if "event_time" not in oof_df.columns:
+            if "index" in oof_df.columns:
+                oof_df = oof_df.rename(columns={"index": "event_time"})
+            else:
+                logger.warning("OOF file %s has no event_time column — skipping", oof_path.name)
+                continue
+
+        oof_df["event_time"] = pd.to_datetime(oof_df["event_time"])
+        n_oof = len(oof_df)
+
+        # ── Join Y* by event_time ─────────────────────────────────────────────
+        ystar_aligned = _align_ystar(ystar, oof_df["event_time"].values)
+        n_matched = int(ystar_aligned.notna().sum())
+        match_rate = n_matched / n_oof if n_oof > 0 else 0.0
+
+        if match_rate < 1.0:
+            logger.warning(
+                "[%s/%s] Y* match rate = %.1f%% (%d/%d) — "
+                "possible tz or index mismatch",
+                model_name, variant_id, match_rate * 100, n_matched, n_oof,
+            )
+            # ── Alignment investigation ───────────────────────────────────────
+            oof_tz   = getattr(oof_df["event_time"].dt, "tz", None)
+            ystar_tz = ystar.index.tz
+            logger.info(
+                "  OOF event_time tz: %s | Y* index tz: %s", oof_tz, ystar_tz
+            )
+            logger.info(
+                "  OOF time range:   %s  →  %s",
+                oof_df["event_time"].min(), oof_df["event_time"].max(),
+            )
+            logger.info(
+                "  Y*  time range:   %s  →  %s",
+                ystar.index.min(), ystar.index.max(),
+            )
+            # Check if events are off by one row (shift test)
+            ystar_shift1 = _align_ystar(ystar.shift(1, freq="1min"), oof_df["event_time"].values)
+            match_shift1 = int(ystar_shift1.notna().sum())
+            ystar_shift_n1 = _align_ystar(ystar.shift(-1, freq="1min"), oof_df["event_time"].values)
+            match_shift_n1 = int(ystar_shift_n1.notna().sum())
+            logger.info(
+                "  Shift test: shift(+1min)=%d matched, shift(-1min)=%d matched",
+                match_shift1, match_shift_n1,
+            )
+        else:
+            logger.info(
+                "[%s/%s] Y* match rate = 100%% (%d events)", model_name, variant_id, n_matched,
+            )
+
+        if n_matched < 10:
+            logger.warning("[%s/%s] Too few matched Y* events (%d) — skipping ROC-AUC", model_name, variant_id, n_matched)
+            rows.append({
+                "market": config.MARKET,
+                "model": model_name,
+                "variant_id": variant_id,
+                "n_oof": n_oof,
+                "n_matched_ystar": n_matched,
+                "match_rate": match_rate,
+                "ystar_pos_rate": ystar_pos_rate,
+                "roc_auc_a_proba": float("nan"),
+                "roc_auc_b_1minus_proba": float("nan"),
+                "roc_auc_c_y_tbm": float("nan"),
+                "roc_auc_d_volatility": float("nan"),
+                "flag_inversion": False,
+            })
+            continue
+
+        # ── Merge OOF with Y* for matched events ─────────────────────────────
+        oof_df["ystar"] = ystar_aligned.values
+        matched = oof_df.dropna(subset=["ystar"]).copy()
+        matched["ystar"] = matched["ystar"].astype(int)
+
+        y_true = matched["ystar"].values
+
+        # (a) Model probability
+        proba_a = matched["proba"].values
+        # (b) 1 - probability
+        proba_b = 1.0 - proba_a
+        # (c) True TBM label y as score
+        proba_c = matched["y"].astype(float).values
+        # (d) Volatility feature at event time
+        vol_aligned = X["volatility"].reindex(
+            pd.DatetimeIndex(matched["event_time"].values)
+        ) if "volatility" in X.columns else None
+
+        def _safe_roc(y_true_arr, scores):
+            """ROC-AUC, handling degenerate cases (all-one class)."""
+            if len(np.unique(y_true_arr)) < 2:
+                return float("nan")
+            try:
+                return float(roc_auc_score(y_true_arr, scores))
+            except Exception:
+                return float("nan")
+
+        roc_a = _safe_roc(y_true, proba_a)
+        roc_b = _safe_roc(y_true, proba_b)
+        roc_c = _safe_roc(y_true, proba_c)
+        roc_d = float("nan")
+        if vol_aligned is not None:
+            vol_vals = vol_aligned.fillna(0.0).values
+            roc_d = _safe_roc(y_true, vol_vals)
+
+        flag_inversion = (
+            not np.isnan(roc_a) and roc_a < 0.5
+            and (
+                (not np.isnan(roc_c) and roc_c > 0.5)
+                or (not np.isnan(roc_d) and roc_d > 0.5)
+            )
+        )
+
+        if flag_inversion:
+            logger.warning(
+                "[%s/%s] INVERSION FLAG: proba ROC-AUC=%.3f < 0.5 "
+                "but y_tbm ROC-AUC=%.3f or vol ROC-AUC=%.3f > 0.5. "
+                "Investigating alignment — do not change code until root cause confirmed.",
+                model_name, variant_id, roc_a, roc_c, roc_d,
+            )
+            # First-5 rows comparison
+            logger.info("  First 5 matched rows (event_time, proba, y_tbm, ystar):")
+            for _, r in matched.head(5).iterrows():
+                logger.info(
+                    "    %s  proba=%.4f  y_tbm=%d  ystar=%d",
+                    r["event_time"], r["proba"], int(r["y"]), int(r["ystar"]),
+                )
+        else:
+            logger.info(
+                "[%s/%s] ROC-AUC — proba=%.3f | 1-proba=%.3f | y_tbm=%.3f | vol=%.3f",
+                model_name, variant_id, roc_a, roc_b, roc_c, roc_d,
+            )
+
+        rows.append({
+            "market": config.MARKET,
+            "model": model_name,
+            "variant_id": variant_id,
+            "n_oof": n_oof,
+            "n_matched_ystar": n_matched,
+            "match_rate": match_rate,
+            "ystar_pos_rate": ystar_pos_rate,
+            "roc_auc_a_proba": roc_a,
+            "roc_auc_b_1minus_proba": roc_b,
+            "roc_auc_c_y_tbm": roc_c,
+            "roc_auc_d_volatility": roc_d,
+            "flag_inversion": flag_inversion,
+        })
+
+    sanity_df = pd.DataFrame(rows)
+    out_path = config.EXPERIMENTS_DIR / "ystar_sanity.csv"
+    sanity_df.to_csv(out_path, index=False)
+    logger.info("Y* sanity results saved -> %s (%d rows)", out_path, len(sanity_df))
+
+    # ── Summary table to stdout ───────────────────────────────────────────────
+    if len(sanity_df) > 0:
+        print(f"\nY* Sanity Check — market={config.MARKET}  c={primary_c}")
+        print(sanity_df[[
+            "model", "variant_id", "match_rate",
+            "roc_auc_a_proba", "roc_auc_b_1minus_proba",
+            "roc_auc_c_y_tbm", "roc_auc_d_volatility", "flag_inversion",
+        ]].to_string(index=False))
+
+    n_inverted = int(sanity_df["flag_inversion"].sum()) if len(sanity_df) > 0 else 0
+    if n_inverted > 0:
+        logger.warning(
+            "Y* sanity: %d row(s) flagged as INVERSION — inspect logs above "
+            "before modifying code.", n_inverted,
+        )
+    else:
+        logger.info("Y* sanity: no inversion flags.")
+
+    return sanity_df
+
+
+# ======================================================================
 # ENTRY POINT
 # ======================================================================
 
@@ -1365,3 +1627,16 @@ if __name__ == "__main__":
     logger.info("Running E4 grid")
     e4 = run_e4_grid(df_clean, events_idx, volatility, X, weights)
     print(f"\nE4 grid: {len(e4)} rows saved to {config.EXPERIMENTS_DIR / 'e4_summary.csv'}")
+
+    # Y* Sanity Check (P7) — runs after OOF files are written by E1-E3
+    logger.info("=" * 60)
+    logger.info("Running Y* sanity check")
+    primary_c_path = config.EXPERIMENTS_DIR / "ystar_primary_c.json"
+    _pc = 2.0
+    if primary_c_path.exists():
+        try:
+            _pc = float(json.loads(primary_c_path.read_text()).get("primary_c", 2.0))
+        except Exception:
+            pass
+    sanity = run_ystar_sanity(df_clean, events_idx, X, primary_c=_pc)
+    print(f"\nY* sanity saved -> {config.EXPERIMENTS_DIR / 'ystar_sanity.csv'}")
