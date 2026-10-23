@@ -147,6 +147,32 @@ Root cause: nested parallelism (RandomizedSearchCV n_jobs=-1 x model n_jobs=-1) 
 Test: FCD_MODE=light python run_all.py --only models_ml while I watch Activity Monitor; report peak RSS per model. Then run the remaining phases one by one with --only.
 ```
 
+### P5.6 — Tiny mode สำหรับทดสอบ code path บน M1 (เพิ่ม 20 ต.ค.)
+```text
+Phase P5.6 — add FCD_MODE=tiny: a code-path test only (numbers are meaningless), must finish the whole chain in < 20 min and stay < 500 MB RSS.
+- tiny inherits light, then overrides: SAMPLE_ROWS=100_000; N_JOBS=1; no hyperparameter tuning (tune=False); inner threshold CV 2 folds; LGBM/XGB n_estimators=20; RF n_estimators=20, max_depth=4; LogReg max_iter=200.
+- DL (RNN/LSTM/GRU/Transformer/TCN): device cpu, epochs=1, hidden/d_model=16, batch 32, lookback 10; lookback ablation only L in {5,10}.
+- SHAP/IG samples=50; BOOTSTRAP_N=10; E4 = 1 config one-at-a-time + 1 factorial config; walk-forward = 1 test month, retrain schedules {never, 1 month}; significance on what exists.
+- ETHUSD in tiny uses the same caps.
+- Outputs go to results/revision_tiny/<MARKET>/ with suffix _TINY.
+- Add scripts/tiny_test.sh: runs every phase with --only, one at a time, for EURUSD then ETHUSD, prints PASS/FAIL per phase and the error tail for failures, and continues on failure. At the end print a summary table.
+Do not change any full-mode default.
+```
+รันทีละ phase ด้วย `--only` ปิดแอปอื่นทั้งหมด เสียบสายชาร์จ เปิด Activity Monitor ไว้ ถ้า FAIL ให้ส่ง error tail ให้ Claude Code แก้ แล้วรันเฉพาะ phase นั้นซ้ำ
+
+### P5.7 — แก้ silent failures ที่พบจาก tiny_test (เพิ่ม 20 ต.ค. 17:30)
+```text
+Phase P5.7. tiny_test reports PASS for every phase, but several sub-experiments failed silently (caught exceptions logged as WARNING). Fix all of them, then make silent failures impossible.
+1. label_experiments.py E4: "cusum_filter() got an unexpected keyword argument 'threshold_multiplier'" -> every m != 3.0 config is skipped. Call cusum_filter with its real signature (check src/cusum.py) so m in {2.0,2.5,3.0,3.5,4.0} all run. This answers reviewer R3#4 and is P0.
+2. market_transfer.py E10: "cannot import name '_get_class_weights_tensor' from 'src.models_dl'" -> all DL variants on ETHUSD are skipped. Use the existing pos_weight logic in models_dl.py (or add that helper there) so GRU runs for A0/A1/A3/A5.
+3. e1_e3_summary.csv: pr_auc_ystar and mcc_ystar are NaN for all 18 rows -> the Y* evaluation (E2, reviewer R5#8) is not working. Fix the alignment of OOF event_time with the Y* series (timezone/index mismatch is the usual cause). Also add roc_auc_ystar, nap_ystar, prevalence_ystar and bootstrap diffs on Y* (A1-A0, A1-A5, A1-A3), because PREREG uses MCC, nap and ROC-AUC on Y*.
+4. Log the Y* positive rate for each market. If it is above 50% in light mode, print a clear WARNING (Y* is meant to be a stress target; we may need c=3.0).
+5. interpretability.py: captum is missing on my Mac. Install it in my environment (pip install captum) and make missing captum a hard error in full mode (no silent skip). Check the "Mean of empty slice" warnings at lines ~798-842 (probably an empty regime group); handle empty groups explicitly.
+6. No more silent failures: every try/except around an experiment, variant, config or model must append to results/.../FAILURES.csv (phase, item, error). run_all.py exits non-zero for a phase if that phase added any failure. In tiny/light mode this makes tiny_test show FAIL. In full mode the chain continues, but run_full.sh prints FAILURES.csv at the end.
+7. tiny_test.sh: after each phase, also fail if any expected output is missing or if any key metric column is entirely NaN (check e1_e3_summary, e4_summary has 5 m values + 3 H values + factorial rows, e10 contains DL rows for ETHUSD).
+Then rerun scripts/tiny_test.sh and show me the summary table plus FAILURES.csv (must be empty).
+```
+
 ### P6 — Lightweight end-to-end + sanity gate (1–2 ชม.)
 ```text
 Phase P6. Run FCD_MODE=light python run_all.py end to end, then check every item of the sanity checklist in revision/REVISION_PLAN.md section 4 and report pass/fail per item with numbers. Fix failures before declaring done. Report total runtime per phase.
