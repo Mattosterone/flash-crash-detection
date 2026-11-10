@@ -23,8 +23,9 @@ Usage
 Phase order:
   pipeline          data_prep + CUSUM + labeling      (src.pipeline_runner)
   features          feature engineering               (src.features)
-  models_ml         LightGBM / XGBoost / RF           (src.models_ml)
+  models_ml         LightGBM / XGBoost / RF / LogReg (src.models_ml)
   models_dl         RNN / LSTM / GRU / Transformer    (src.models_dl)
+  significance      block-bootstrap + DeLong tests   (src.significance)
   interpretability  SHAP + Integrated Gradients       (src.interpretability)
   evaluation        leakage + labeling comparison     (src.evaluation)
   robustness        robustness / sensitivity checks   (src.robustness)
@@ -76,6 +77,7 @@ PHASE_ORDER = [
     "features",
     "models_ml",
     "models_dl",
+    "significance",
     "interpretability",
     "evaluation",
     "robustness",
@@ -88,6 +90,7 @@ PHASE_MODULE = {
     "features":         "src.features",
     "models_ml":        "src.models_ml",
     "models_dl":        "src.models_dl",
+    "significance":     "src.significance",
     "interpretability": "src.interpretability",
     "evaluation":       "src.evaluation",
     "robustness":       "src.robustness",

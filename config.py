@@ -213,11 +213,13 @@ XGBOOST_PARAMS: dict = {
     "eval_metric": "aucpr",
     "use_label_encoder": False,
     "random_state": RANDOM_SEED,
-    "n_jobs": N_JOBS,
+    # macOS M1: n_jobs=1 in test mode prevents the OpenMP deadlock that occurs
+    # when XGBoost is trained after LightGBM in the same process (both libs
+    # share OMP but initialize conflicting thread pools).  "approx" alone is
+    # insufficient on this machine; forcing single-thread eliminates OMP use.
+    # Full mode keeps N_JOBS for performance.
+    "n_jobs": 1 if IS_TEST else N_JOBS,
     "verbosity": 0,
-    # macOS M1: "approx" avoids an OpenMP deadlock that occurs when XGBoost
-    # is trained in the same process as LightGBM (the two libs share OMP but
-    # initialize conflicting thread pools; "approx" uses a different path).
     "tree_method": "approx",
 }
 
@@ -300,6 +302,9 @@ ML_TUNING_SPACE: dict = {
         "min_samples_leaf": [1, 5, 10],
         "max_features": ["sqrt", "log2", 0.5],
     },
+    "logreg": {
+        "C": [0.01, 0.1, 1, 10],
+    },
 }
 
 # ======================================================================
@@ -380,6 +385,12 @@ MODEL_DISPLAY_NAMES: dict[str, str] = {
     "transformer": "Transformer",
     "logreg": "Logistic Regression",
 }
+
+# ======================================================================
+# STATISTICAL SIGNIFICANCE TESTING
+# ======================================================================
+# Number of bootstrap resamples for block-bootstrap AUC comparison.
+BOOTSTRAP_N: int = TEST_BUDGET["bootstrap_n"] if IS_TEST else 1_000
 MODEL_COLORS: dict[str, str] = {
     "lgbm": "#0072B2",
     "xgboost": "#E69F00",

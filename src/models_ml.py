@@ -37,6 +37,7 @@ import pandas as pd
 from lightgbm import LGBMClassifier
 from sklearn.base import clone
 from sklearn.ensemble import RandomForestClassifier
+from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import (
     average_precision_score,
     brier_score_loss,
@@ -62,7 +63,7 @@ logger = setup_logging(__name__)
 # ======================================================================
 
 def create_ml_models(class_ratio: float) -> dict[str, Any]:
-    """Instantiate all three ML classifiers from config parameters.
+    """Instantiate all four ML classifiers from config parameters.
 
     Parameters
     ----------
@@ -74,7 +75,7 @@ def create_ml_models(class_ratio: float) -> dict[str, Any]:
     Returns
     -------
     dict
-        Keys: ``"lgbm"``, ``"xgboost"``, ``"rf"``.
+        Keys: ``"lgbm"``, ``"xgboost"``, ``"rf"``, ``"logreg"``.
         Values: unfitted sklearn-compatible classifier instances.
     """
     lgbm = LGBMClassifier(**config.LGBM_PARAMS)
@@ -87,11 +88,24 @@ def create_ml_models(class_ratio: float) -> dict[str, Any]:
 
     rf = RandomForestClassifier(**config.RF_PARAMS)
 
+    # Logistic Regression: linear reference model; StandardScaler already
+    # applied per fold so raw L2 regularisation via C is meaningful.
+    # C is tuned on the inner CV from [0.01, 0.1, 1, 10].
+    # n_jobs=1: lbfgs ignores n_jobs for binary classification; using
+    # config.N_JOBS initialises joblib workers that can deadlock on macOS M1
+    # when other libraries (LightGBM, XGBoost) have already set OMP state.
+    logreg = LogisticRegression(
+        class_weight="balanced",
+        max_iter=1000,
+        random_state=config.RANDOM_SEED,
+        n_jobs=1,
+    )
+
     logger.info(
-        "Created ML models | lgbm / xgboost / rf | initial class_ratio=%.3f",
+        "Created ML models | lgbm / xgboost / rf / logreg | initial class_ratio=%.3f",
         class_ratio,
     )
-    return {"lgbm": lgbm, "xgboost": xgb, "rf": rf}
+    return {"lgbm": lgbm, "xgboost": xgb, "rf": rf, "logreg": logreg}
 
 
 # ======================================================================

@@ -2,10 +2,11 @@
 models_dl.py — Module 8: Deep learning model training under Purged-Embargo CV.
 Master's Thesis: Leakage-Aware ML Framework for Flash Crash Detection
 
-Implements leakage-aware training pipelines for three recurrent models:
+Implements leakage-aware training pipelines for four DL models:
   - Vanilla RNN
   - LSTM
   - GRU
+  - Transformer (TransformerDetector)
 
 Leakage safeguards per fold (non-negotiable, see CLAUDE.md):
   1. Feature scaling fit on TRAIN ONLY; test transformed with train scaler.
@@ -26,14 +27,18 @@ SequenceDataset
 CrashDetector
     Recurrent model: RNN/LSTM/GRU -> Dropout -> Linear -> Sigmoid.
 
+TransformerDetector
+    Transformer model: Linear projection -> learned positional embedding ->
+    TransformerEncoder (2 layers) -> last token -> Linear -> Sigmoid.
+
 create_dl_models(input_size)
-    Build initial model configs for all three DL architectures.
+    Build initial model configs for all four DL architectures.
 
 train_evaluate_dl(X, y, t1, weights, model_name, model_class, cv, device)
     Full purged-CV pipeline for one DL model; returns per-fold + aggregate metrics.
 
 run_all_dl_models(X, y, t1, weights)
-    Train & evaluate all 3 DL models; returns DataFrame for Table 3.
+    Train & evaluate all 4 DL models; returns DataFrame for Table 3.
 """
 
 import copy
@@ -206,12 +211,91 @@ class CrashDetector(nn.Module):
         return prob
 
 
+class TransformerDetector(nn.Module):
+    """Transformer-based crash-detection classifier.
+
+    Architecture:
+        Input (batch, seq_len, n_features)
+          -> Linear(n_features -> d_model)          input projection
+          -> + learned positional embedding          (Embedding(max_len, d_model))
+          -> TransformerEncoder (num_layers, d_model, nhead,
+                                 dim_feedforward, dropout, batch_first=True)
+          -> last token (position seq_len - 1)       (batch, d_model)
+          -> Linear(d_model -> 1)
+          -> Sigmoid
+        Output (batch, 1) — crash probability in [0, 1].
+
+    Parameters
+    ----------
+    input_size : int
+        Number of features per time step.
+    d_model : int
+        Internal model dimension (must be divisible by nhead).  Default 64.
+    nhead : int
+        Number of attention heads.  Default 4.
+    num_layers : int
+        Number of stacked TransformerEncoder layers.  Default 2.
+    dim_feedforward : int
+        Feed-forward dimension inside each encoder layer.  Default 128.
+    dropout : float
+        Dropout probability inside TransformerEncoderLayer.  Default 0.3.
+    max_len : int
+        Maximum sequence length; size of the positional embedding table.
+        Must be >= the lookback used at inference.  Default config.DL_LOOKBACK.
+    """
+
+    def __init__(
+        self,
+        input_size: int,
+        d_model: int = 64,
+        nhead: int = 4,
+        num_layers: int = 2,
+        dim_feedforward: int = 128,
+        dropout: float = 0.3,
+        max_len: int = config.DL_LOOKBACK,
+    ) -> None:
+        super().__init__()
+        self.input_proj = nn.Linear(input_size, d_model)
+        self.pos_emb = nn.Embedding(max_len, d_model)
+        encoder_layer = nn.TransformerEncoderLayer(
+            d_model=d_model,
+            nhead=nhead,
+            dim_feedforward=dim_feedforward,
+            dropout=dropout,
+            batch_first=True,
+        )
+        self.encoder = nn.TransformerEncoder(encoder_layer, num_layers=num_layers)
+        self.fc = nn.Linear(d_model, 1)
+        self.sigmoid = nn.Sigmoid()
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """Forward pass.
+
+        Parameters
+        ----------
+        x : torch.Tensor
+            Shape (batch, seq_len, input_size).
+
+        Returns
+        -------
+        torch.Tensor
+            Shape (batch, 1) — crash probabilities in [0, 1].
+        """
+        x = self.input_proj(x)                           # (batch, seq_len, d_model)
+        seq_len = x.size(1)
+        positions = torch.arange(seq_len, device=x.device).unsqueeze(0)  # (1, seq_len)
+        x = x + self.pos_emb(positions)                  # (batch, seq_len, d_model)
+        x = self.encoder(x)                              # (batch, seq_len, d_model)
+        last = x[:, -1, :]                               # (batch, d_model)
+        return self.sigmoid(self.fc(last))               # (batch, 1)
+
+
 # ======================================================================
 # MODEL FACTORY
 # ======================================================================
 
 def create_dl_models(input_size: int) -> dict[str, dict[str, Any]]:
-    """Build CrashDetector init-kwargs for all three DL architectures.
+    """Build model init-kwargs for all four DL architectures.
 
     Parameters
     ----------
@@ -221,20 +305,42 @@ def create_dl_models(input_size: int) -> dict[str, dict[str, Any]]:
     Returns
     -------
     dict
-        Keys: ``"rnn"``, ``"lstm"``, ``"gru"``.
-        Values: dicts containing ``"rnn_type"`` and ``"init_kwargs"``
-        suitable for ``CrashDetector(**init_kwargs)``.
+        Keys: ``"rnn"``, ``"lstm"``, ``"gru"``, ``"transformer"``.
+        Each value is a dict with:
+          ``"model_class"``  — the nn.Module subclass to instantiate
+          ``"init_kwargs"``  — keyword arguments for its constructor
     """
-    common = {
+    rnn_common = {
         "input_size": input_size,
         "hidden_size": config.DL_HIDDEN_SIZE,
         "num_layers": config.DL_NUM_LAYERS,
         "dropout": config.DL_DROPOUT,
     }
     return {
-        "rnn":  {"rnn_type": "RNN",  "init_kwargs": {**common, "rnn_type": "RNN"}},
-        "lstm": {"rnn_type": "LSTM", "init_kwargs": {**common, "rnn_type": "LSTM"}},
-        "gru":  {"rnn_type": "GRU",  "init_kwargs": {**common, "rnn_type": "GRU"}},
+        "rnn": {
+            "model_class": CrashDetector,
+            "init_kwargs": {**rnn_common, "rnn_type": "RNN"},
+        },
+        "lstm": {
+            "model_class": CrashDetector,
+            "init_kwargs": {**rnn_common, "rnn_type": "LSTM"},
+        },
+        "gru": {
+            "model_class": CrashDetector,
+            "init_kwargs": {**rnn_common, "rnn_type": "GRU"},
+        },
+        "transformer": {
+            "model_class": TransformerDetector,
+            "init_kwargs": {
+                "input_size": input_size,
+                "d_model": 64,
+                "nhead": 4,
+                "num_layers": 2,
+                "dim_feedforward": 128,
+                "dropout": 0.3,
+                "max_len": config.DL_LOOKBACK,
+            },
+        },
     }
 
 
@@ -410,7 +516,7 @@ def _compute_metrics(
 
 
 def _predict_loader(
-    model: CrashDetector,
+    model: nn.Module,
     loader: DataLoader,
     device: torch.device,
 ) -> tuple[np.ndarray, np.ndarray]:
@@ -443,7 +549,7 @@ def _predict_loader(
 
 
 def _compute_val_pr_auc(
-    model: CrashDetector,
+    model: nn.Module,
     loader: DataLoader,
     device: torch.device,
 ) -> float:
@@ -462,14 +568,14 @@ def _compute_val_pr_auc(
 # ======================================================================
 
 def _train_fold(
-    model: CrashDetector,
+    model: nn.Module,
     train_loader: DataLoader,
     val_loader: DataLoader,
     pos_weight_scalar: float,
     device: torch.device,
     model_name: str,
     fold_num: int,
-) -> tuple[CrashDetector, list[float], list[float]]:
+) -> tuple[nn.Module, list[float], list[float]]:
     """Training loop with early stopping and LR scheduling for one fold.
 
     Leakage safeguards enforced here:
@@ -496,7 +602,7 @@ def _train_fold(
 
     Returns
     -------
-    CrashDetector
+    nn.Module
         Best model state restored from the checkpoint with highest
         validation PR-AUC.
     list[float]
@@ -645,7 +751,7 @@ def train_evaluate_dl(
         Sample uniqueness weights (not used in DL training; retained
         for API parity with train_evaluate_ml).
     model_name : str
-        One of ``"rnn"``, ``"lstm"``, ``"gru"``.
+        One of ``"rnn"``, ``"lstm"``, ``"gru"``, ``"transformer"``.
     model_cfg : dict
         Entry from ``create_dl_models()``, containing ``"init_kwargs"``.
     cv : PurgedEmbargoKFold
@@ -669,7 +775,7 @@ def train_evaluate_dl(
         train_times    : list[float]   — seconds per fold (train + val)
         infer_times    : list[float]   — seconds per fold (test inference)
         model_name     : str
-        trained_models : list[CrashDetector] — one per fold (best checkpoint)
+        trained_models : list[nn.Module] — one per fold (best checkpoint)
 
     Side effects
     ------------
@@ -829,7 +935,8 @@ def train_evaluate_dl(
         )
 
         # ── Instantiate fresh model ──────────────────────────────────────
-        model = CrashDetector(**model_cfg["init_kwargs"])
+        model_cls = model_cfg.get("model_class", CrashDetector)
+        model = model_cls(**model_cfg["init_kwargs"])
 
         # ── Train ────────────────────────────────────────────────────────
         t_start = time.perf_counter()
@@ -964,7 +1071,7 @@ def run_all_dl_models(
     weights: pd.Series,
     device: Optional[torch.device] = None,
 ) -> pd.DataFrame:
-    """Train and evaluate RNN, LSTM, and GRU under Purged-Embargo CV.
+    """Train and evaluate RNN, LSTM, GRU, and Transformer under Purged-Embargo CV.
 
     Parameters
     ----------
@@ -987,6 +1094,7 @@ def run_all_dl_models(
 
     Side effects
     ------------
+    Prints parameter counts for all DL models before training begins.
     Saves each model's best fold (highest test PR-AUC) as a pickle under
     ``config.PROCESSED_DATA_DIR / "models" / "<model_name>_best.pkl"``.
     Saves ``results/tables/table3_dl_part.csv``.
@@ -1009,6 +1117,18 @@ def run_all_dl_models(
     )
 
     model_configs = create_dl_models(input_size=config.N_FEATURES)
+
+    # Print trainable parameter counts for all architectures before training
+    print("\nDL model parameter counts:")
+    for name, cfg in model_configs.items():
+        m_cls = cfg["model_class"]
+        m = m_cls(**cfg["init_kwargs"])
+        n_params = _count_parameters(m)
+        display = config.MODEL_DISPLAY_NAMES.get(name, name)
+        print(f"  {display:<22s}: {n_params:>9,d} trainable parameters")
+        del m
+    print()
+
     all_results: dict[str, dict] = {}
 
     for name, model_cfg in model_configs.items():
@@ -1045,6 +1165,22 @@ def run_all_dl_models(
     logger.info("Table 3 DL part saved -> %s", out_path)
 
     return table3_dl
+
+
+def _count_parameters(model: nn.Module) -> int:
+    """Return the total number of trainable parameters in a model.
+
+    Parameters
+    ----------
+    model : nn.Module
+        Any PyTorch module.
+
+    Returns
+    -------
+    int
+        Sum of numel() for all parameters where requires_grad is True.
+    """
+    return sum(p.numel() for p in model.parameters() if p.requires_grad)
 
 
 def _save_best_dl_model(result: dict[str, Any], model_name: str) -> None:
