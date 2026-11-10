@@ -60,7 +60,7 @@ from torch.utils.data import DataLoader, Dataset
 
 import config
 from src.purged_cv import PurgedEmbargoKFold
-from src.utils import setup_logging
+from src.utils import setup_logging, save_oof_predictions
 
 logger = setup_logging(__name__)
 
@@ -540,6 +540,8 @@ def train_evaluate_dl(
     model_cfg: dict[str, Any],
     cv: PurgedEmbargoKFold,
     device: Optional[torch.device] = None,
+    experiment: str = "main_dl",
+    labeling: str = "adaptive",
 ) -> dict[str, Any]:
     """Train and evaluate one DL model under Purged-Embargo CV.
 
@@ -580,6 +582,12 @@ def train_evaluate_dl(
         Pre-built CV splitter aligned with X.
     device : torch.device, optional
         Compute device.  Auto-detected if None.
+    experiment : str
+        Experiment identifier written to the saved predictions file.
+        Default ``"main_dl"``.
+    labeling : str
+        Labeling scheme written to the saved predictions file.
+        Default ``"adaptive"``.
 
     Returns
     -------
@@ -592,6 +600,12 @@ def train_evaluate_dl(
         infer_times    : list[float]   — seconds per fold (test inference)
         model_name     : str
         trained_models : list[CrashDetector] — one per fold (best checkpoint)
+
+    Side effects
+    ------------
+    Saves ``config.PREDICTIONS_DIR / f"{experiment}_{model_name}.parquet"``
+    with the standard OOF schema (event_time index, columns: fold, y_true,
+    y_prob, threshold, model, experiment, labeling).
     """
     if device is None:
         device = detect_device()
@@ -824,6 +838,8 @@ def train_evaluate_dl(
 
     predictions_df = pd.concat(all_predictions).sort_index()
 
+    save_oof_predictions(predictions_df, experiment, model_name, labeling)
+
     return {
         "fold_metrics":    fold_metrics,
         "mean_metrics":    mean_metrics,
@@ -908,6 +924,8 @@ def run_all_dl_models(
             model_cfg=model_cfg,
             cv=outer_cv,
             device=device,
+            experiment="main_dl",
+            labeling="adaptive",
         )
         all_results[name] = result
 

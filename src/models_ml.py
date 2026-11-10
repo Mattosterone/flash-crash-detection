@@ -52,7 +52,7 @@ from xgboost import XGBClassifier
 
 import config
 from src.purged_cv import PurgedEmbargoKFold
-from src.utils import setup_logging
+from src.utils import setup_logging, save_oof_predictions
 
 logger = setup_logging(__name__)
 
@@ -176,6 +176,8 @@ def train_evaluate_ml(
     model: Any,
     cv: PurgedEmbargoKFold,
     tune: bool = False,
+    experiment: str = "main_ml",
+    labeling: str = "adaptive",
 ) -> dict[str, Any]:
     """Train and evaluate one ML model under Purged-Embargo CV.
 
@@ -210,6 +212,12 @@ def train_evaluate_ml(
     tune : bool
         If True, run inner RandomizedSearchCV to find best hyperparameters
         before final fold training.  Default False.
+    experiment : str
+        Experiment identifier written to the saved predictions file.
+        Default ``"main_ml"``.
+    labeling : str
+        Labeling scheme written to the saved predictions file.
+        Default ``"adaptive"``.
 
     Returns
     -------
@@ -223,6 +231,12 @@ def train_evaluate_ml(
         infer_times    : list[float] — seconds per fold
         model_name     : str
         trained_models : list        — fitted models (one per fold)
+
+    Side effects
+    ------------
+    Saves ``config.PREDICTIONS_DIR / f"{experiment}_{model_name}.parquet"``
+    with the standard OOF schema (event_time index, columns: fold, y_true,
+    y_prob, threshold, model, experiment, labeling).
     """
     X_arr = X.values.astype(np.float32)
     y_arr = y.values
@@ -355,6 +369,8 @@ def train_evaluate_ml(
     )
 
     predictions_df = pd.concat(all_predictions).sort_index()
+
+    save_oof_predictions(predictions_df, experiment, model_name, labeling)
 
     return {
         "fold_metrics":    fold_metrics,
@@ -499,6 +515,8 @@ def run_all_ml_models(
             model=model_instance,
             cv=outer_cv,
             tune=tune,
+            experiment="main_ml",
+            labeling="adaptive",
         )
         all_results[name] = result
 

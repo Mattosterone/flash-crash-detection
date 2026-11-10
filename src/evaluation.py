@@ -53,7 +53,7 @@ from sklearn.preprocessing import StandardScaler
 
 import config
 from src.purged_cv import PurgedEmbargoKFold
-from src.utils import setup_logging
+from src.utils import setup_logging, save_oof_predictions
 
 logger = setup_logging(__name__)
 
@@ -346,6 +346,7 @@ def _train_evaluate_ml_standard_kfold(
     fold_size = n // n_splits
 
     fold_metrics: list[dict] = []
+    all_predictions: list[pd.DataFrame] = []
     train_times: list[float] = []
     infer_times: list[float] = []
 
@@ -405,6 +406,15 @@ def _train_evaluate_ml_standard_kfold(
             metrics["roc_auc"], metrics["pr_auc"], metrics["f1"],
         )
 
+        # Collect OOF predictions
+        test_index = X.index[test_idx]
+        all_predictions.append(pd.DataFrame({
+            "fold":      fold_num,
+            "y_true":    y_te.astype(int),
+            "y_prob":    proba_test,
+            "threshold": opt_threshold,
+        }, index=test_index))
+
         del X_tr, X_te, X_tr_sc, X_te_sc, proba_train, proba_test
         gc.collect()
 
@@ -422,11 +432,16 @@ def _train_evaluate_ml_standard_kfold(
         mean_metrics["pr_auc"],  std_metrics["pr_auc"],
     )
 
+    predictions_df = pd.concat(all_predictions).sort_index() if all_predictions else pd.DataFrame(
+        columns=["fold", "y_true", "y_prob", "threshold"]
+    )
+
     return {
         "fold_metrics":  fold_metrics,
         "mean_metrics":  mean_metrics,
         "std_metrics":   std_metrics,
         "model_name":    model_name,
+        "predictions":   predictions_df,
     }
 
 
@@ -508,6 +523,8 @@ def run_labeling_comparison(
             model=models[name],
             cv=outer_cv_std,
             tune=False,   # no tuning for comparison experiment (speed + fairness)
+            experiment="labeling_comparison",
+            labeling="standard",
         )
         # Drop trained model objects to save memory
         result.pop("trained_models", None)
@@ -598,6 +615,13 @@ def run_leakage_comparison(
             model_name=name,
             model=models[name],
             n_splits=config.CV_N_SPLITS,
+        )
+        # Save OOF predictions for the leakage experiment
+        save_oof_predictions(
+            result["predictions"],
+            experiment="leakage_std_kfold",
+            model=name,
+            labeling="adaptive",
         )
         standard_kfold_results[name] = result
         gc.collect()

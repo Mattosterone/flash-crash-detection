@@ -60,7 +60,7 @@ from src.labeling import apply_standard_tbm
 from src.features import get_feature_matrix
 from src.sample_weights import compute_sample_weights
 from src.purged_cv import PurgedEmbargoKFold
-from src.utils import setup_logging
+from src.utils import setup_logging, save_oof_predictions
 
 logger = setup_logging(__name__)
 
@@ -332,8 +332,8 @@ def _train_rf_cv(
     weights: pd.Series,
     embargo_pct: float,
     n_splits: int = _ROBUST_CV_SPLITS,
-) -> dict[str, float]:
-    """Train Random Forest with PurgedEmbargoKFold, return mean metrics.
+) -> dict:
+    """Train Random Forest with PurgedEmbargoKFold, return metrics and predictions.
 
     Uses default RF params from config (no nested hyperparameter tuning).
     Leakage rules enforced:
@@ -351,8 +351,11 @@ def _train_rf_cv(
 
     Returns
     -------
-    dict with mean roc_auc, pr_auc, f1, precision, recall, brier_score,
-    mcc, mean_train_time_s, mean_infer_time_s.
+    dict with:
+        mean roc_auc, pr_auc, f1, precision, recall, brier_score,
+        mcc, mean_train_time_s, mean_infer_time_s — scalar floats.
+        predictions : pd.DataFrame with index=event_time and columns
+            fold, y_true, y_prob, threshold (standard OOF schema).
     """
     cv = PurgedEmbargoKFold(n_splits=n_splits, t1=t1, embargo_pct=embargo_pct)
 
@@ -363,6 +366,7 @@ def _train_rf_cv(
     base_model = RandomForestClassifier(**config.RF_PARAMS)
 
     fold_metrics: list[dict] = []
+    all_predictions: list[pd.DataFrame] = []
     train_times: list[float] = []
     infer_times: list[float] = []
 
@@ -406,17 +410,31 @@ def _train_rf_cv(
             train_times[-1],
         )
 
+        # Collect OOF predictions
+        test_index = X.index[test_idx]
+        all_predictions.append(pd.DataFrame({
+            "fold":      fold_num,
+            "y_true":    y_te.astype(int),
+            "y_prob":    proba_te,
+            "threshold": threshold,
+        }, index=test_index))
+
         del X_tr, X_te, X_tr_sc, X_te_sc
         gc.collect()
 
     if not fold_metrics:
         logger.error("All folds skipped — returning zeros.")
-        return {k: 0.0 for k in config.EVAL_METRICS + ["mean_train_time_s", "mean_infer_time_s"]}
+        empty = {k: 0.0 for k in config.EVAL_METRICS + ["mean_train_time_s", "mean_infer_time_s"]}
+        empty["predictions"] = pd.DataFrame(
+            columns=["fold", "y_true", "y_prob", "threshold"]
+        )
+        return empty
 
     metric_keys = config.EVAL_METRICS
-    result = {k: float(np.mean([fm[k] for fm in fold_metrics])) for k in metric_keys}
+    result: dict = {k: float(np.mean([fm[k] for fm in fold_metrics])) for k in metric_keys}
     result["mean_train_time_s"] = float(np.mean(train_times))
     result["mean_infer_time_s"] = float(np.mean(infer_times))
+    result["predictions"] = pd.concat(all_predictions).sort_index()
     return result
 
 
@@ -649,7 +667,7 @@ def run_all_robustness_checks(
         )
 
         # Train & evaluate
-        metrics = _train_rf_cv(
+        cv_result = _train_rf_cv(
             X=X,
             y=y,
             t1=t1,
@@ -657,6 +675,19 @@ def run_all_robustness_checks(
             embargo_pct=setting["embargo_pct"],
             n_splits=_ROBUST_CV_SPLITS,
         )
+
+        # Save OOF predictions — experiment slug is the lower-cased setting name
+        # with spaces/special characters replaced (filesystem-safe).
+        slug = setting["name"].lower().replace(" ", "_").replace("%", "pct")
+        labeling_used = "standard" if setting["relabel"] else "adaptive"
+        save_oof_predictions(
+            cv_result["predictions"],
+            experiment=f"robustness_{slug}",
+            model="rf",
+            labeling=labeling_used,
+        )
+
+        metrics = {k: v for k, v in cv_result.items() if k != "predictions"}
 
         row = {
             "setting":        setting["name"],

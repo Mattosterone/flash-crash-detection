@@ -188,6 +188,87 @@ def save_result(
     return path
 
 
+def save_oof_predictions(
+    predictions_df: pd.DataFrame,
+    experiment: str,
+    model: str,
+    labeling: str,
+) -> Path:
+    """Save out-of-fold predictions to the standard predictions directory.
+
+    Writes ``config.PREDICTIONS_DIR / f"{experiment}_{model}.parquet"`` with
+    index ``event_time`` (DatetimeIndex) and columns:
+    ``fold, y_true, y_prob, threshold, model, experiment, labeling``.
+
+    Each event must appear exactly once (one test fold per event).
+
+    Parameters
+    ----------
+    predictions_df : pd.DataFrame
+        Index: DatetimeIndex (event_time).
+        Required columns: fold, y_true (or label), y_prob (or proba), threshold.
+        A ``pred`` column is accepted but dropped from the output.
+    experiment : str
+        Experiment identifier, e.g. ``"main_ml"``, ``"labeling_comparison"``.
+    model : str
+        Model identifier, e.g. ``"lgbm"``, ``"gru"``, ``"rf"``.
+    labeling : str
+        Labeling scheme: ``"adaptive"`` or ``"standard"``.
+
+    Returns
+    -------
+    Path
+        Absolute path of the written parquet file.
+
+    Raises
+    ------
+    ValueError
+        If the index is not a DatetimeIndex or required columns are missing.
+    """
+    if not isinstance(predictions_df.index, pd.DatetimeIndex):
+        raise ValueError(
+            "save_oof_predictions: predictions_df must have a DatetimeIndex"
+        )
+
+    df = predictions_df.copy()
+
+    # Normalise column aliases produced by the model training functions
+    if "proba" in df.columns and "y_prob" not in df.columns:
+        df = df.rename(columns={"proba": "y_prob"})
+    if "label" in df.columns and "y_true" not in df.columns:
+        df = df.rename(columns={"label": "y_true"})
+
+    required = {"fold", "y_true", "y_prob", "threshold"}
+    missing = required - set(df.columns)
+    if missing:
+        raise ValueError(
+            f"save_oof_predictions: predictions_df missing columns {missing}"
+        )
+
+    df["model"]      = model
+    df["experiment"] = experiment
+    df["labeling"]   = labeling
+    df.index.name    = "event_time"
+
+    # Drop pred column (binary decision; not part of standard schema)
+    df = df.drop(columns=[c for c in ("pred",) if c in df.columns])
+
+    # Enforce column order
+    ordered = ["fold", "y_true", "y_prob", "threshold", "model", "experiment", "labeling"]
+    df = df[[c for c in ordered if c in df.columns]]
+
+    path = config.PREDICTIONS_DIR / f"{experiment}_{model}.parquet"
+    df.to_parquet(path, index=True)
+
+    _log = logging.getLogger(__name__)
+    _log.info(
+        "OOF predictions saved | experiment=%s  model=%s  labeling=%s  "
+        "n=%d  path=%s",
+        experiment, model, labeling, len(df), path,
+    )
+    return path
+
+
 def load_result(
     name: str,
     subdir: Optional[Path] = None,
