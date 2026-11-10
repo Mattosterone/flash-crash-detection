@@ -517,7 +517,7 @@ def run_labeling_comparison(
     # ── Format Table 4 ────────────────────────────────────────────────────
     table4 = format_table4(adaptive_ml_results, standard_label_results)
     out_path = config.TABLES_DIR / "table4_labeling_comparison.csv"
-    table4.to_csv(out_path)
+    table4.to_csv(out_path, encoding="utf-8")
     logger.info("Table 4 saved -> %s", out_path)
 
     # ── Figure 4: class distribution comparison ───────────────────────────
@@ -605,7 +605,7 @@ def run_leakage_comparison(
     # ── Format Table 5 ────────────────────────────────────────────────────
     table5 = format_table5(purged_ml_results, standard_kfold_results)
     out_path = config.TABLES_DIR / "table5_leakage_comparison.csv"
-    table5.to_csv(out_path)
+    table5.to_csv(out_path, encoding="utf-8")
     logger.info("Table 5 saved -> %s", out_path)
 
     # ── Figure 6: leakage inflation visualization ─────────────────────────
@@ -976,8 +976,8 @@ if __name__ == "__main__":
 
     set_reproducibility(config.RANDOM_SEED)
     logger.info(
-        "Phase 7: Evaluation + comparison experiments | LIGHTWEIGHT_MODE=%s",
-        config.LIGHTWEIGHT_MODE,
+        "Phase 7: Evaluation + comparison experiments | RUN_MODE=%s",
+        config.RUN_MODE,
     )
 
     # ── Load adaptive feature-label dataset ──────────────────────────────

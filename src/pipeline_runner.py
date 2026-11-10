@@ -1,8 +1,8 @@
 """
 pipeline_runner.py — Sequential pipeline runner with memory cleanup.
 
-Runs each phase in order, freeing memory between steps.
-Respects config.LIGHTWEIGHT_MODE and config.USE_FLOAT32.
+Runs data-prep, CUSUM, and labeling phases in order, freeing memory between
+steps.  RUN_MODE is read from the FCD_MODE env var set by run_all.py.
 
 Usage:
     python -m src.pipeline_runner
@@ -24,15 +24,15 @@ logger = setup_logging(__name__)
 
 def _log_mode() -> None:
     """Log active runtime configuration."""
-    if config.LIGHTWEIGHT_MODE:
+    if config.IS_TEST:
         logger.info(
-            "Runtime: LIGHTWEIGHT_MODE=True (last %d rows), USE_FLOAT32=%s",
-            config.SAMPLE_ROWS,
+            "Runtime: RUN_MODE=test (last %.0f%% of rows), USE_FLOAT32=%s",
+            config.TEST_DATA_FRACTION * 100,
             config.USE_FLOAT32,
         )
     else:
         logger.info(
-            "Runtime: LIGHTWEIGHT_MODE=False (full dataset), USE_FLOAT32=%s",
+            "Runtime: RUN_MODE=full (all rows), USE_FLOAT32=%s",
             config.USE_FLOAT32,
         )
 
@@ -184,7 +184,7 @@ def main() -> None:
     run_phase_c()
 
     logger.info("=" * 60)
-    logger.info("Pipeline complete. All outputs in data/processed/")
+    logger.info("Pipeline complete. All outputs in %s", config.PROCESSED_DATA_DIR)
     logger.info("=" * 60)
 
 

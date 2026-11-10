@@ -320,7 +320,7 @@ def engineer_features(df: pd.DataFrame) -> pd.DataFrame:
     logger.info(
         "engineer_features: input shape=%s, mode=%s",
         df.shape,
-        "LIGHTWEIGHT" if config.LIGHTWEIGHT_MODE else "FULL",
+        config.RUN_MODE.upper(),
     )
 
     out = df.copy()

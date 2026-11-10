@@ -93,9 +93,9 @@ table1 = pd.DataFrame([
     {"Item": "CV folds (purged-embargo)", "Value": str(config.CV_N_SPLITS)},
     {"Item": "Embargo fraction",          "Value": f"{config.CV_PCT_EMBARGO*100:.1f}%"},
     {"Item": "Embargo duration (approx)", "Value": str(embargo_td).split(".")[0]},
-    {"Item": "LIGHTWEIGHT_MODE",          "Value": str(config.LIGHTWEIGHT_MODE)},
+    {"Item": "RUN_MODE",                   "Value": config.RUN_MODE},
 ])
-table1.to_csv(TABS / "table1_dataset_summary.csv", index=False)
+table1.to_csv(TABS / "table1_dataset_summary.csv", index=False, encoding="utf-8")
 print("  -> table1_dataset_summary.csv")
 
 # ──────────────────────────────────────────────────────────────────────────────
@@ -124,7 +124,7 @@ for fold_idx, (train_idx, test_idx) in enumerate(cv.split(X, y)):
     })
 
 table2 = pd.DataFrame(rows)
-table2.to_csv(TABS / "table2_class_distribution.csv", index=False)
+table2.to_csv(TABS / "table2_class_distribution.csv", index=False, encoding="utf-8")
 print("  -> table2_class_distribution.csv")
 print(table2.to_string(index=False))
 
@@ -201,7 +201,7 @@ for dl_name in ["RNN", "LSTM", "GRU"]:
 
 if table6_rows:
     table6 = pd.concat(table6_rows, ignore_index=True)
-    table6.to_csv(TABS / "table6_top_features.csv", index=False)
+    table6.to_csv(TABS / "table6_top_features.csv", index=False, encoding="utf-8")
     print("  -> table6_top_features.csv")
 
 del table6_rows
@@ -303,7 +303,7 @@ try:
     device = "cpu"
 
     # Build sequences for DL eval
-    lookback = 10 if config.LIGHTWEIGHT_MODE else config.DL_LOOKBACK
+    lookback = config.DL_LOOKBACK
     X_eval_seq = np.zeros((len(X_eval), lookback, X.shape[1]), dtype=np.float32)
     X_all_sc = scaler_eval.transform(X)
     eval_start = len(X) - n_eval
@@ -441,7 +441,7 @@ print("\nGenerating Figure 8 (Integrated Gradients) …")
 try:
     from src.models_dl import CrashDetector
     device = "cpu"
-    lookback = 10 if config.LIGHTWEIGHT_MODE else config.DL_LOOKBACK
+    lookback = config.DL_LOOKBACK
 
     # Re-build eval tensor from X (last 20% as proxy)
     n_ig = min(500, int(len(X) * 0.20))
@@ -816,7 +816,7 @@ nb = {
 }
 
 nb_path = notebooks_dir / "10_final.ipynb"
-with open(nb_path, "w") as f:
+with open(nb_path, "w", encoding="utf-8") as f:
     json.dump(nb, f, indent=1)
 print(f"  -> {nb_path}")
 

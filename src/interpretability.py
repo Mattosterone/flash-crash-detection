@@ -83,7 +83,7 @@ def shap_analysis(
         must match the representation the model was trained on.
     n_samples : int
         Number of events to subsample before computing SHAP.
-        Reduced to config.SHAP_BACKGROUND_SAMPLES in LIGHTWEIGHT_MODE via
+        Reduced to config.SHAP_BACKGROUND_SAMPLES in test mode via
         the calling orchestrator.
     n_bootstrap : int
         Number of bootstrap resamples for 95% CI computation.
@@ -778,12 +778,8 @@ def run_interpretability_analysis(
     X_scaled_arr = scaler.transform(X_arr).astype(np.float32)
     X_scaled_df = pd.DataFrame(X_scaled_arr, index=X.index, columns=X.columns)
 
-    # SHAP sample size
-    shap_n = (
-        config.SHAP_BACKGROUND_SAMPLES * 5   # 500 in lightweight -> use background * 5
-        if config.LIGHTWEIGHT_MODE
-        else 2000
-    )
+    # SHAP sample size: config.IG_SAMPLE_SIZE already accounts for test/full mode
+    shap_n = config.IG_SAMPLE_SIZE
     shap_n = min(shap_n, len(X_scaled_df))
 
     # ── Step 3: SHAP on best ML model ─────────────────────────────────────
@@ -843,17 +839,17 @@ def run_interpretability_analysis(
         top_k=5,
     )
     table6_path = config.TABLES_DIR / "table6_feature_rankings.csv"
-    table6.to_csv(table6_path, index=False)
+    table6.to_csv(table6_path, index=False, encoding="utf-8")
     logger.info("Table 6 saved -> %s", table6_path)
     logger.info("\n%s", table6.to_string())
 
     # ── Step 6: Save full importance tables ───────────────────────────────
     shap_imp_path = config.TABLES_DIR / "shap_feature_importance.csv"
-    shap_result["feature_importance"].to_csv(shap_imp_path, index=False)
+    shap_result["feature_importance"].to_csv(shap_imp_path, index=False, encoding="utf-8")
     logger.info("SHAP feature importance table saved -> %s", shap_imp_path)
 
     ig_imp_path = config.TABLES_DIR / "ig_feature_importance.csv"
-    ig_result["feature_importance"].to_csv(ig_imp_path, index=False)
+    ig_result["feature_importance"].to_csv(ig_imp_path, index=False, encoding="utf-8")
     logger.info("IG feature importance table saved -> %s", ig_imp_path)
 
     logger.info("=== Phase 8 interpretability analysis complete ===")
@@ -928,8 +924,8 @@ if __name__ == "__main__":
 
     set_reproducibility(config.RANDOM_SEED)
     logger.info(
-        "Phase 8: Interpretability | LIGHTWEIGHT_MODE=%s",
-        config.LIGHTWEIGHT_MODE,
+        "Phase 8: Interpretability | RUN_MODE=%s",
+        config.RUN_MODE,
     )
 
     # Load feature-label dataset (adaptive labels, same as Phase 5/6)

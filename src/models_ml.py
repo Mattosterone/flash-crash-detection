@@ -420,7 +420,7 @@ def _tune_model(
         cv=inner_cv,
         scoring=config.TUNING_SCORING,
         random_state=config.RANDOM_SEED,
-        n_jobs=-1,          # use all available cores on HPC
+        n_jobs=1,           # never nested: model already uses config.N_JOBS
         refit=False,        # we rebuild the model ourselves with best params
     )
 
@@ -512,7 +512,7 @@ def run_all_ml_models(
     table3 = _build_table3(all_results)
 
     out_path = config.TABLES_DIR / "table3_ml_part.csv"
-    table3.to_csv(out_path)
+    table3.to_csv(out_path, encoding="utf-8")
     logger.info("Table 3 ML part saved -> %s", out_path)
 
     return table3
@@ -588,7 +588,7 @@ if __name__ == "__main__":
     from src.utils import set_reproducibility
 
     set_reproducibility(config.RANDOM_SEED)
-    logger.info("Phase 5: ML model training | LIGHTWEIGHT_MODE=%s", config.LIGHTWEIGHT_MODE)
+    logger.info("Phase 5: ML model training | RUN_MODE=%s", config.RUN_MODE)
 
     # ── Load feature-label dataset ──────────────────────────────────────
     data_path = config.PROCESSED_DATA_DIR / "X_y_adaptive.parquet"

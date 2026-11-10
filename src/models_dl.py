@@ -243,29 +243,39 @@ def create_dl_models(input_size: int) -> dict[str, dict[str, Any]]:
 # ======================================================================
 
 def _effective_lookback() -> int:
-    """Return lookback length, reduced to 10 in LIGHTWEIGHT_MODE.
+    """Return lookback length (DL_LOOKBACK for both modes in revision-2).
 
-    See CLAUDE.md: "In lightweight mode, use batch_size=64, lookback=10."
+    Both test and full mode use config.DL_LOOKBACK=20.  Test mode keeps
+    budgets small via TEST_BUDGET (fewer epochs, folds) rather than a
+    shorter lookback.
     """
-    return 10 if config.LIGHTWEIGHT_MODE else config.DL_LOOKBACK
+    return config.DL_LOOKBACK
 
 
 def detect_device() -> torch.device:
-    """Auto-detect the best available PyTorch compute device.
+    """Select the PyTorch compute device based on config.DL_DEVICE.
 
-    Priority: Apple Silicon MPS > CUDA > CPU.
+    "cpu"  -> always CPU (used in test mode to avoid sharing RAM on 8 GB Mac)
+    "auto" -> CUDA > MPS > CPU (used in full mode)
+    Any other string is passed directly to torch.device().
 
     Returns
     -------
     torch.device
     """
-    if torch.backends.mps.is_available():
-        dev = torch.device("mps")
-    elif torch.cuda.is_available():
-        dev = torch.device("cuda")
-    else:
+    setting = config.DL_DEVICE
+    if setting == "cpu":
         dev = torch.device("cpu")
-    logger.info("Using device: %s", dev)
+    elif setting == "auto":
+        if torch.cuda.is_available():
+            dev = torch.device("cuda")
+        elif torch.backends.mps.is_available():
+            dev = torch.device("mps")
+        else:
+            dev = torch.device("cpu")
+    else:
+        dev = torch.device(setting)
+    logger.info("DL device: %s (DL_DEVICE=%r)", dev, setting)
     return dev
 
 
@@ -588,9 +598,8 @@ def train_evaluate_dl(
 
     lookback = _effective_lookback()
     logger.info(
-        "[%s] Starting DL training | device=%s, lookback=%d, "
-        "LIGHTWEIGHT_MODE=%s",
-        model_name, device, lookback, config.LIGHTWEIGHT_MODE,
+        "[%s] Starting DL training | device=%s, lookback=%d, RUN_MODE=%s",
+        model_name, device, lookback, config.RUN_MODE,
     )
 
     X_arr = X.values.astype(np.float32)
@@ -913,7 +922,7 @@ def run_all_dl_models(
 
     table3_dl = _build_table3_dl(all_results)
     out_path = config.TABLES_DIR / "table3_dl_part.csv"
-    table3_dl.to_csv(out_path)
+    table3_dl.to_csv(out_path, encoding="utf-8")
     logger.info("Table 3 DL part saved -> %s", out_path)
 
     return table3_dl
@@ -988,10 +997,7 @@ if __name__ == "__main__":
     from src.utils import set_reproducibility
 
     set_reproducibility(config.RANDOM_SEED)
-    logger.info(
-        "Phase 6: DL model training | LIGHTWEIGHT_MODE=%s",
-        config.LIGHTWEIGHT_MODE,
-    )
+    logger.info("Phase 6: DL model training | RUN_MODE=%s", config.RUN_MODE)
 
     # ── Load feature-label dataset ────────────────────────────────────────
     data_path = config.PROCESSED_DATA_DIR / "X_y_adaptive.parquet"
@@ -1030,7 +1036,7 @@ if __name__ == "__main__":
         table3_full = pd.concat([table3_ml, table3_dl])
 
         full_path = config.TABLES_DIR / "table3_main_performance.csv"
-        table3_full.to_csv(full_path)
+        table3_full.to_csv(full_path, encoding="utf-8")
 
         print("\n" + "=" * 70)
         print("TABLE 3 — FULL (ML + DL, Purged-Embargo CV, Adaptive Labels)")

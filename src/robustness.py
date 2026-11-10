@@ -494,9 +494,7 @@ def compile_table7_computational(
         })
 
     # ── DL timing ────────────────────────────────────────────────────────
-    effective_lookback = (
-        config.DL_LOOKBACK if not config.LIGHTWEIGHT_MODE else 10
-    )
+    effective_lookback = config.DL_LOOKBACK
     dl_param_counts = _count_dl_params(
         input_size=config.N_FEATURES,
         hidden_size=config.DL_HIDDEN_SIZE,
@@ -833,7 +831,7 @@ def run_robustness_phase(
     logger.info("Compiling Table 7 (computational feasibility)...")
     table7 = compile_table7_computational()
     t7_path = config.TABLES_DIR / "table7_computational.csv"
-    table7.to_csv(t7_path, index=False)
+    table7.to_csv(t7_path, index=False, encoding="utf-8")
     logger.info("Table 7 saved -> %s", t7_path)
 
     # Print Table 7
@@ -854,7 +852,7 @@ def run_robustness_phase(
         cusum_events=cusum_events,
     )
     t8_path = config.TABLES_DIR / "table8_robustness.csv"
-    table8.to_csv(t8_path, index=False)
+    table8.to_csv(t8_path, index=False, encoding="utf-8")
     logger.info("Table 8 saved -> %s", t8_path)
 
     # Print Table 8
