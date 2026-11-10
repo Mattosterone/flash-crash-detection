@@ -744,13 +744,15 @@ def train_evaluate_dl(
         train_time = time.perf_counter() - t_start
         train_times.append(train_time)
 
-        # ── Leakage Rule 2: threshold optimised on TRAIN portion only ────
-        proba_train, y_train_true = _predict_loader(
-            trained_model, train_loader, device
-        )
-        opt_threshold = _optimize_threshold(y_train_true, proba_train)
+        # ── Leakage Rule 2: threshold from validation split (not training) ─
+        # The validation split is the last 20% of the outer training fold,
+        # held out during training — unbiased because the model never saw
+        # these events during weight updates.
+        proba_val, y_val_true = _predict_loader(trained_model, val_loader, device)
+        opt_threshold = _optimize_threshold(y_val_true.astype(int), proba_val)
         logger.debug(
-            "[%s] Fold %d opt_threshold=%.4f", model_name, fold_num, opt_threshold,
+            "[%s] Fold %d opt_threshold=%.4f (from validation split)",
+            model_name, fold_num, opt_threshold,
         )
 
         # ── Inference on TEST fold ────────────────────────────────────────
@@ -801,7 +803,7 @@ def train_evaluate_dl(
              train_ds, val_ds, test_ds,
              X_tr, X_te, X_tr_sc, X_te_sc,
              X_tr_only, X_va, X_va_ctx, X_te_ctx,
-             proba_train, proba_test)
+             proba_val, proba_test)
         gc.collect()
         if str(device) == "mps":
             torch.mps.empty_cache()

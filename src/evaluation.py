@@ -54,6 +54,7 @@ from sklearn.preprocessing import StandardScaler
 import config
 from src.purged_cv import PurgedEmbargoKFold
 from src.utils import setup_logging, save_oof_predictions
+from src.models_ml import _threshold_from_oof_cv
 
 logger = setup_logging(__name__)
 
@@ -304,6 +305,7 @@ def format_table5(
 def _train_evaluate_ml_standard_kfold(
     X: pd.DataFrame,
     y: pd.Series,
+    t1: pd.Series,
     weights: pd.Series,
     model_name: str,
     model: Any,
@@ -311,9 +313,12 @@ def _train_evaluate_ml_standard_kfold(
 ) -> dict[str, Any]:
     """Train/evaluate one ML model using standard time-ordered KFold (no purge).
 
-    This is intentionally LEAKY — used ONLY to quantify leakage inflation
-    for RQ4 (Table 5). The fold split preserves temporal order but does NOT
-    purge or embargo any events.
+    This is intentionally LEAKY for the outer split — used ONLY to quantify
+    leakage inflation for the leakage comparison experiment (Table 5). The
+    fold split preserves temporal order but does NOT purge or embargo events.
+
+    Threshold selection uses an inner OOF CV (consistent with the main
+    experiment) so only the outer split varies between this and purged CV.
 
     Parameters
     ----------
@@ -321,6 +326,8 @@ def _train_evaluate_ml_standard_kfold(
         Feature matrix (18 features), DatetimeIndex sorted ascending.
     y : pd.Series
         Binary labels aligned with X.
+    t1 : pd.Series
+        Label end-times aligned with X (needed for inner OOF threshold CV).
     weights : pd.Series
         Sample uniqueness weights aligned with X.
     model_name : str
@@ -332,7 +339,7 @@ def _train_evaluate_ml_standard_kfold(
 
     Returns
     -------
-    dict with keys: fold_metrics, mean_metrics, std_metrics, model_name.
+    dict with keys: fold_metrics, mean_metrics, std_metrics, model_name, predictions.
     """
     from lightgbm import LGBMClassifier
     from xgboost import XGBClassifier
@@ -380,14 +387,16 @@ def _train_evaluate_ml_standard_kfold(
         if model_name == "xgboost":
             fold_model.set_params(scale_pos_weight=fold_ratio)
 
+        # Threshold from inner OOF CV — same rule as main experiment
+        # (only the outer split is different; threshold selection is not)
+        opt_threshold = _threshold_from_oof_cv(
+            fold_model, model_name, X_tr_sc, y_tr, t1.iloc[train_idx], fold_ratio
+        )
+
         t_start = time.perf_counter()
         fold_model.fit(X_tr_sc, y_tr, sample_weight=w_tr)
         train_time = time.perf_counter() - t_start
         train_times.append(train_time)
-
-        # Threshold optimised on train (rule kept constant; only CV differs)
-        proba_train = fold_model.predict_proba(X_tr_sc)[:, 1]
-        opt_threshold = optimize_threshold(y_tr, proba_train)
 
         t_infer = time.perf_counter()
         proba_test = fold_model.predict_proba(X_te_sc)[:, 1]
@@ -415,7 +424,7 @@ def _train_evaluate_ml_standard_kfold(
             "threshold": opt_threshold,
         }, index=test_index))
 
-        del X_tr, X_te, X_tr_sc, X_te_sc, proba_train, proba_test
+        del X_tr, X_te, X_tr_sc, X_te_sc, proba_test
         gc.collect()
 
     metric_keys = list(config.EVAL_METRICS)
@@ -611,6 +620,7 @@ def run_leakage_comparison(
         result = _train_evaluate_ml_standard_kfold(
             X=X,
             y=y,
+            t1=t1,
             weights=weights,
             model_name=name,
             model=models[name],

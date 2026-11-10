@@ -295,18 +295,23 @@ def train_evaluate_ml(
 
         best_params_list.append(fold_best_params)
 
-        # ── Train ─────────────────────────────────────────────────────────
+        # ── Leakage Rule 2: threshold from inner OOF CV (not in-sample) ──
+        # Run an inner 3-fold PurgedEmbargoKFold on the training fold to get
+        # unbiased OOF probability estimates; optimise F1 on those estimates.
+        # The model passed is configured (possibly tuned) but NOT yet fitted.
+        opt_threshold = _threshold_from_oof_cv(
+            fold_model, model_name, X_tr_sc, y_tr, t1.iloc[train_idx], fold_ratio
+        )
+        logger.debug(
+            "[%s] Fold %d opt_threshold=%.4f (from inner OOF CV)",
+            model_name, fold_num, opt_threshold,
+        )
+
+        # ── Train final model on the full outer training fold ─────────────
         t_start = time.perf_counter()
         fold_model.fit(X_tr_sc, y_tr, sample_weight=w_tr)
         train_time = time.perf_counter() - t_start
         train_times.append(train_time)
-
-        # ── Leakage Rule 2: threshold optimised on TRAIN fold only ────────
-        proba_train = fold_model.predict_proba(X_tr_sc)[:, 1]
-        opt_threshold = _optimize_threshold(y_tr, proba_train)
-        logger.debug(
-            "[%s] Fold %d opt_threshold=%.4f", model_name, fold_num, opt_threshold,
-        )
 
         # ── Inference on TEST fold ────────────────────────────────────────
         t_infer = time.perf_counter()
@@ -343,7 +348,7 @@ def train_evaluate_ml(
         all_predictions.append(fold_preds)
 
         trained_models.append(fold_model)
-        del X_tr, X_te, X_tr_sc, X_te_sc, proba_train, proba_test
+        del X_tr, X_te, X_tr_sc, X_te_sc, proba_test
         gc.collect()
 
     # ── Aggregate across folds ────────────────────────────────────────────
@@ -383,6 +388,77 @@ def train_evaluate_ml(
         "model_name":      model_name,
         "trained_models":  trained_models,
     }
+
+
+def _threshold_from_oof_cv(
+    base_model: Any,
+    model_name: str,
+    X_tr_sc: np.ndarray,
+    y_tr: np.ndarray,
+    t1_train: pd.Series,
+    fold_ratio: float,
+    n_splits: int = config.THRESHOLD_OOF_CV_SPLITS,
+) -> float:
+    """Find F1-optimal threshold using inner OOF predictions on the training fold.
+
+    Runs an inner PurgedEmbargoKFold on the outer-fold training data to get
+    unbiased out-of-fold probability estimates, then returns the threshold
+    that maximises F1 on those estimates.
+
+    This avoids the in-sample bias of optimising the threshold on the same
+    data used to fit the model (Part A.3 #5 fix).
+
+    Parameters
+    ----------
+    base_model : sklearn estimator
+        Configured (possibly tuned) but unfitted estimator.  Cloned per inner fold.
+    model_name : str
+        One of ``"lgbm"``, ``"xgboost"``, ``"rf"``.  Controls XGBoost
+        scale_pos_weight handling inside each inner fold.
+    X_tr_sc : np.ndarray
+        Scaled training features (float32), shape (n_train, n_features).
+    y_tr : np.ndarray
+        Training labels, shape (n_train,).
+    t1_train : pd.Series
+        Label end-times for the outer training fold; index must align
+        row-for-row with X_tr_sc (same DatetimeIndex used for inner CV).
+    fold_ratio : float
+        n_neg / n_pos from the outer training fold; used as default
+        scale_pos_weight for inner XGBoost fits when inner ratio is undefined.
+    n_splits : int
+        Number of inner CV folds.  Default ``config.THRESHOLD_OOF_CV_SPLITS`` = 3.
+
+    Returns
+    -------
+    float
+        F1-optimal threshold in [0, 1] derived from inner OOF predictions.
+    """
+    # Temporary DataFrame with the training fold's DatetimeIndex for inner CV
+    X_tmp = pd.DataFrame(X_tr_sc, index=t1_train.index)
+    inner_cv = PurgedEmbargoKFold(
+        n_splits=n_splits,
+        t1=t1_train,
+        embargo_pct=config.CV_PCT_EMBARGO,
+    )
+
+    oof_proba = np.empty(len(y_tr), dtype=np.float64)
+
+    for inner_tr_idx, inner_te_idx in inner_cv.split(X_tmp):
+        X_in_tr = X_tr_sc[inner_tr_idx]
+        y_in_tr  = y_tr[inner_tr_idx]
+        X_in_te  = X_tr_sc[inner_te_idx]
+
+        inner_model = clone(base_model)
+        if model_name == "xgboost":
+            n_pos_in = int((y_in_tr == 1).sum())
+            n_neg_in = int((y_in_tr == 0).sum())
+            inner_ratio = n_neg_in / n_pos_in if n_pos_in > 0 else fold_ratio
+            inner_model.set_params(scale_pos_weight=inner_ratio)
+
+        inner_model.fit(X_in_tr, y_in_tr)
+        oof_proba[inner_te_idx] = inner_model.predict_proba(X_in_te)[:, 1]
+
+    return _optimize_threshold(y_tr, oof_proba)
 
 
 def _tune_model(

@@ -105,18 +105,21 @@ NO_CRASH_LABEL: int = 0
 # ======================================================================
 # TRIPLE BARRIER METHOD — ADAPTIVE
 # ======================================================================
-# λ values so that high-vol regime gets WIDER barriers (correcting v1 error).
-# Default: λ 0.75 / 1.00 / 1.25 as described in the paper text.
-# As-submitted variant (λ 0.4 / 1.0 / 0.2) is a named experiment, not the
-# default.  To be confirmed with advisor; see REVISION_PLAN.md Part C.
-TBM_ADAPTIVE_PT_LOW_VOL: float = 3.75    # PT = 0.75 × TBM_PROFIT_TAKING
-TBM_ADAPTIVE_PT_HIGH_VOL: float = 6.25   # PT = 1.25 × TBM_PROFIT_TAKING
-TBM_ADAPTIVE_SL_LOW_VOL: float = 3.75    # SL mirrors PT (symmetric)
-TBM_ADAPTIVE_SL_HIGH_VOL: float = 6.25
-TBM_ADAPTIVE_VOL_LOOKBACK: int = 1_440   # bars for regime vol estimate (paper: 1,440)
-TBM_ADAPTIVE_VOL_PERCENTILE: float = 0.75
-TBM_ADAPTIVE_Q_LOW: float = 0.25
-TBM_ADAPTIVE_Q_HIGH: float = 0.75
+# λ multipliers for each volatility regime.  Applied to both barriers by
+# default (ADAPTIVE_SCALE="both"); set to "lower_only" to scale only the
+# stop-loss barrier (ablation experiment).
+#
+# Primary rule (as described in the paper text — revision-2 default):
+#   low-vol  → narrow barriers (λ=0.75)
+#   normal   → unchanged  (λ=1.00)
+#   high-vol → wide barriers (λ=1.25)
+#
+# As-submitted variant (λ 0.4 / 1.0 / 0.2 with window=100) is a named
+# experiment in the sensitivity analysis — do NOT set it here as default.
+ADAPTIVE_LAMBDA: dict[str, float] = {"low": 0.75, "normal": 1.00, "high": 1.25}
+ADAPTIVE_Q: tuple[float, float] = (0.25, 0.75)   # (q_low, q_high) percentile cuts
+ADAPTIVE_RANK_WINDOW: int = 1_440                 # rolling window (bars) for vol rank
+ADAPTIVE_SCALE: str = "both"                      # "both" | "lower_only"
 
 # ======================================================================
 # FEATURE ENGINEERING
@@ -259,6 +262,9 @@ EVAL_METRICS: list[str] = [
 ]
 THRESHOLD_OPT_METRIC: str = "f1"
 THRESHOLD_SEARCH_GRID: int = 100
+# Inner CV folds used to generate OOF probabilities for threshold selection
+# (trees only; DL uses the validation split instead).
+THRESHOLD_OOF_CV_SPLITS: int = 3
 
 # ======================================================================
 # HYPERPARAMETER TUNING (RandomizedSearchCV)

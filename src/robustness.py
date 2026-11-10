@@ -61,6 +61,7 @@ from src.features import get_feature_matrix
 from src.sample_weights import compute_sample_weights
 from src.purged_cv import PurgedEmbargoKFold
 from src.utils import setup_logging, save_oof_predictions
+from src.models_ml import _threshold_from_oof_cv
 
 logger = setup_logging(__name__)
 
@@ -384,15 +385,19 @@ def _train_rf_cv(
         X_tr_sc = scaler.fit_transform(X_tr)
         X_te_sc = scaler.transform(X_te)
 
-        # Train
+        # Leakage rule 2: threshold from inner OOF CV (not in-sample)
+        n_pos_tr = int((y_tr == 1).sum())
+        n_neg_tr = int((y_tr == 0).sum())
+        fold_ratio = n_neg_tr / n_pos_tr if n_pos_tr > 0 else 1.0
+        threshold = _threshold_from_oof_cv(
+            clone(base_model), "rf", X_tr_sc, y_tr, t1.iloc[train_idx], fold_ratio
+        )
+
+        # Train final model on full fold
         model = clone(base_model)
         t0 = time.perf_counter()
         model.fit(X_tr_sc, y_tr, sample_weight=w_tr)
         train_times.append(time.perf_counter() - t0)
-
-        # Leakage rule 2: threshold on train predictions
-        proba_tr = model.predict_proba(X_tr_sc)[:, 1]
-        threshold = _optimize_threshold(y_tr, proba_tr)
 
         # Inference on test
         t_infer = time.perf_counter()
