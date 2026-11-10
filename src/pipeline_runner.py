@@ -128,11 +128,12 @@ def run_phase_c() -> None:
     gc.collect()
 
     # --- Adaptive TBM ---
-    high_factor = config.TBM_ADAPTIVE_PT_HIGH_VOL / config.TBM_PROFIT_TAKING
-    low_factor = config.TBM_ADAPTIVE_PT_LOW_VOL / config.TBM_PROFIT_TAKING
     logger.info(
-        "Adaptive TBM: regime_window=%d, high_factor=%.3f, low_factor=%.3f",
-        config.TBM_ADAPTIVE_VOL_LOOKBACK, high_factor, low_factor,
+        "Adaptive TBM: rank_window=%d, lambda=%s, q=%s, scale=%s",
+        config.ADAPTIVE_RANK_WINDOW,
+        config.ADAPTIVE_LAMBDA,
+        config.ADAPTIVE_Q,
+        config.ADAPTIVE_SCALE,
     )
     labels_adaptive = apply_adaptive_tbm(
         close=close,
@@ -141,11 +142,6 @@ def run_phase_c() -> None:
         pt=config.TBM_PROFIT_TAKING,
         sl=config.TBM_STOP_LOSS,
         max_horizon=config.TBM_HORIZON_BARS,
-        regime_window=config.TBM_ADAPTIVE_VOL_LOOKBACK,
-        high_vol_pct=config.TBM_ADAPTIVE_VOL_PERCENTILE * 100.0,
-        low_vol_pct=(1.0 - config.TBM_ADAPTIVE_VOL_PERCENTILE) * 100.0,
-        high_vol_factor=high_factor,
-        low_vol_factor=low_factor,
     )
     gc.collect()
 

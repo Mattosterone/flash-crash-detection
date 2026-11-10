@@ -9,17 +9,21 @@ Implements Phase 9 of the thesis pipeline:
   - Figure 10: Sensitivity plot (recall / PR-AUC / MCC vs. setting)
 
 Robustness settings (all evaluated on best model = Random Forest):
-  1. Baseline       : horizon=60, pt=1.5, sl=1.0, embargo=0.01, features=all
+  1. Baseline       : horizon=60, pt=5.0, sl=5.0, embargo=0.01, features=all
   2. Alt horizon 30 : horizon=30, same barriers/embargo, features=all
-  3. Alt horizon 90 : horizon=90, same barriers/embargo, features=all
-  4. Narrow barriers: horizon=60, pt=1.0, sl=0.5, embargo=0.01, features=all
-  5. Wide barriers  : horizon=60, pt=2.0, sl=1.5, embargo=0.01, features=all
+  3. Alt horizon 120: horizon=120, same barriers/embargo, features=all
+  4. Narrow barriers: horizon=60, pt=3.0, sl=3.0, embargo=0.01, features=all
+  5. Wide barriers  : horizon=60, pt=7.0, sl=7.0, embargo=0.01, features=all
   6. Top-5 features : baseline params, features=top-5 by RF importance
   7. Embargo 0.5%   : baseline params, embargo_pct=0.005
   8. Embargo 2.0%   : baseline params, embargo_pct=0.02
 
-CV uses 3-fold PurgedEmbargoKFold in all robustness checks
-(lighter than the 5-fold used for main results; consistent within Table 8).
+All relabeling settings (2–5) use the SAME adaptive primary labeling rule as
+the baseline (config.ADAPTIVE_LAMBDA / ADAPTIVE_Q / ADAPTIVE_RANK_WINDOW /
+ADAPTIVE_SCALE) so that barrier changes are isolated from labeling-rule changes.
+
+CV uses config.CV_N_SPLITS-fold PurgedEmbargoKFold in all robustness checks
+(same as main experiments; controlled within Table 8).
 No nested hyperparameter tuning — default RF params throughout.
 
 Public API
@@ -56,7 +60,7 @@ from sklearn.metrics import (
 from sklearn.preprocessing import StandardScaler
 
 import config
-from src.labeling import apply_standard_tbm
+from src.labeling import apply_adaptive_tbm
 from src.features import get_feature_matrix
 from src.sample_weights import compute_sample_weights
 from src.purged_cv import PurgedEmbargoKFold
@@ -65,8 +69,9 @@ from src.models_ml import _threshold_from_oof_cv
 
 logger = setup_logging(__name__)
 
-# Number of CV folds for robustness checks (3 for speed; noted in paper)
-_ROBUST_CV_SPLITS: int = 3
+# CV folds for robustness checks — same as main experiments (config.CV_N_SPLITS)
+# so that the only variable between Table 3 and Table 8 is the RF params / features.
+_ROBUST_CV_SPLITS: int = config.CV_N_SPLITS
 
 
 # ======================================================================
@@ -244,9 +249,12 @@ def _build_dataset_for_setting(
 
     If ``setting["relabel"]`` is False, the baseline adaptive labels are
     used (with optional feature subsetting or embargo change).
-    If ``setting["relabel"]`` is True, ``apply_standard_tbm`` is called
-    with the setting's pt / sl / horizon to generate new labels, then
-    features are re-aligned.
+    If ``setting["relabel"]`` is True, ``apply_adaptive_tbm`` is called
+    with the setting's pt / sl / horizon and the primary adaptive params
+    from config (ADAPTIVE_LAMBDA / ADAPTIVE_Q / ADAPTIVE_RANK_WINDOW /
+    ADAPTIVE_SCALE) to generate new labels, then features are re-aligned.
+    Using the same labeling rule isolates the barrier/horizon change as
+    the only source of variation from the baseline.
 
     Parameters
     ----------
@@ -277,17 +285,21 @@ def _build_dataset_for_setting(
 
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")
-            labels = apply_standard_tbm(
+            labels = apply_adaptive_tbm(
                 close=df_clean["close"],
                 events=cusum_events,
                 volatility=volatility,
                 pt=setting["pt"],
                 sl=setting["sl"],
                 max_horizon=setting["horizon"],
+                adaptive_lambda=config.ADAPTIVE_LAMBDA,
+                adaptive_q=config.ADAPTIVE_Q,
+                rank_window=config.ADAPTIVE_RANK_WINDOW,
+                scale=config.ADAPTIVE_SCALE,
             )
 
         logger.info(
-            "[%s] Re-labeled: %d events, crash_rate=%.3f",
+            "[%s] Re-labeled (adaptive primary rule): %d events, crash_rate=%.3f",
             setting["name"], len(labels), labels["bin"].mean(),
         )
 
@@ -683,13 +695,13 @@ def run_all_robustness_checks(
 
         # Save OOF predictions — experiment slug is the lower-cased setting name
         # with spaces/special characters replaced (filesystem-safe).
+        # All robustness settings use adaptive labeling (relabeled or baseline).
         slug = setting["name"].lower().replace(" ", "_").replace("%", "pct")
-        labeling_used = "standard" if setting["relabel"] else "adaptive"
         save_oof_predictions(
             cv_result["predictions"],
             experiment=f"robustness_{slug}",
             model="rf",
-            labeling=labeling_used,
+            labeling="adaptive",
         )
 
         metrics = {k: v for k, v in cv_result.items() if k != "predictions"}
@@ -893,7 +905,7 @@ def run_robustness_phase(
 
     # Print Table 8
     print("\n" + "=" * 70)
-    print("TABLE 8 — ROBUSTNESS CHECKS (Random Forest, 3-fold purged CV)")
+    print(f"TABLE 8 — ROBUSTNESS CHECKS (Random Forest, {_ROBUST_CV_SPLITS}-fold purged CV)")
     print("=" * 70)
     display_cols = ["setting", "n_events", "crash_rate", "horizon_bars",
                     "pt_multiplier", "sl_multiplier", "embargo_pct",

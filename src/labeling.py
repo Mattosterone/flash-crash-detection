@@ -165,6 +165,7 @@ def apply_standard_tbm(
     n_skipped_horizon = 0
     n_skipped_vol = 0
     n_skipped_missing = 0
+    n_skipped_empty_path = 0
 
     for event_time in events:
         # --- Vertical barrier check ---
@@ -179,6 +180,14 @@ def apply_standard_tbm(
             n_skipped_missing += 1
             continue
 
+        # --- Vertical barrier position (last bar <= t1_ts) ---
+        t1_pos = close_idx.searchsorted(t1_ts, side="right") - 1
+
+        # --- Empty path check (A.3 #10): gap before horizon end ---
+        if t1_pos <= event_pos:
+            n_skipped_empty_path += 1
+            continue
+
         # --- Volatility at event ---
         sigma = vol_vals[event_pos]
         if np.isnan(sigma) or sigma == 0.0:
@@ -190,9 +199,6 @@ def apply_standard_tbm(
         # --- Barrier levels ---
         upper = c0 * (1.0 + pt * sigma)
         lower = c0 * (1.0 - sl * sigma)
-
-        # --- Vertical barrier position (last bar <= t1_ts) ---
-        t1_pos = close_idx.searchsorted(t1_ts, side="right") - 1
 
         # --- Find first touch ---
         touch_ts, label, barrier_type = _barrier_touch(
@@ -208,8 +214,6 @@ def apply_standard_tbm(
             }
         )
 
-    labels = pd.DataFrame(rows, index=pd.DatetimeIndex([r["t1"] for r in rows]))
-    # Re-index by event time (not touch time)
     valid_events = [
         e
         for e in events
@@ -217,7 +221,9 @@ def apply_standard_tbm(
         and not np.isnan(vol_vals[ts_to_pos[e]])
         and vol_vals[ts_to_pos[e]] != 0.0
         and (e + horizon_td) <= last_ts
+        and (close_idx.searchsorted(e + horizon_td, side="right") - 1) > ts_to_pos[e]
     ]
+    labels = pd.DataFrame(rows)
     labels.index = pd.DatetimeIndex(valid_events)
     labels.index.name = "datetime"
 
@@ -226,12 +232,13 @@ def apply_standard_tbm(
 
     logger.info(
         "Standard TBM: %d events -> %d labeled | "
-        "skipped: horizon=%d, vol=%d, missing=%d",
+        "skipped: horizon=%d, vol=%d, missing=%d, empty_path=%d",
         len(events),
         len(labels),
         n_skipped_horizon,
         n_skipped_vol,
         n_skipped_missing,
+        n_skipped_empty_path,
     )
     logger.info(
         "Class distribution: crash(1)=%d (%.2f%%), no-crash(0)=%d (%.2f%%)",
@@ -255,26 +262,23 @@ def apply_adaptive_tbm(
     pt: float = config.TBM_PROFIT_TAKING,
     sl: float = config.TBM_STOP_LOSS,
     max_horizon: int = config.TBM_HORIZON_BARS,
-    regime_window: int = config.TBM_ADAPTIVE_VOL_LOOKBACK,
-    high_vol_pct: float = 75.0,
-    low_vol_pct: float = 25.0,
-    high_vol_factor: float = config.TBM_ADAPTIVE_PT_HIGH_VOL / config.TBM_PROFIT_TAKING,
-    low_vol_factor: float = config.TBM_ADAPTIVE_PT_LOW_VOL / config.TBM_PROFIT_TAKING,
+    adaptive_lambda: Optional[dict[str, float]] = None,
+    adaptive_q: Optional[tuple[float, float]] = None,
+    rank_window: Optional[int] = None,
+    scale: Optional[str] = None,
 ) -> pd.DataFrame:
     """Apply the Adaptive Triple Barrier Method with regime-adjusted barriers.
 
     Step 1 — Regime detection:
-        Computes a rolling percentile rank of volatility over ``regime_window``
+        Computes a rolling percentile rank of volatility over ``rank_window``
         bars (using only past data, no lookahead).  At each event:
-            rank > high_vol_pct/100 -> HIGH   regime -> multiply pt & sl by high_vol_factor
-            rank < low_vol_pct/100  -> LOW    regime -> multiply pt & sl by low_vol_factor
-            otherwise               -> NORMAL regime -> unchanged multipliers
+            rank > q_high -> HIGH   regime -> multiply barriers by lambda["high"]
+            rank < q_low  -> LOW    regime -> multiply barriers by lambda["low"]
+            otherwise     -> NORMAL regime -> multiply barriers by lambda["normal"]
 
-    Step 2 — Barrier construction (same as standard TBM but with pt_adj / sl_adj).
-
-    The regime logic reflects that high-volatility environments require
-    relatively smaller multipliers to remain sensitive to crash events, while
-    low-volatility environments require wider barriers to avoid spurious labels.
+    Step 2 — Barrier construction:
+        scale="both"       : pt_adj = pt * λ,  sl_adj = sl * λ
+        scale="lower_only" : pt_adj = pt,       sl_adj = sl * λ
 
     Parameters
     ----------
@@ -285,23 +289,23 @@ def apply_adaptive_tbm(
     volatility : pd.Series
         EWM volatility series aligned with ``close``.
     pt : float
-        Base profit-taking multiplier. Adjusted per regime.
+        Base profit-taking multiplier.
     sl : float
-        Base stop-loss multiplier. Adjusted per regime.
+        Base stop-loss multiplier.
     max_horizon : int
         Maximum holding period in bars (minutes).
-    regime_window : int
-        Rolling window (bars) for volatility percentile rank computation.
-    high_vol_pct : float
-        Percentile threshold (0–100) above which the regime is HIGH.
-    low_vol_pct : float
-        Percentile threshold (0–100) below which the regime is LOW.
-    high_vol_factor : float
-        Multiplicative factor applied to pt and sl in HIGH-vol regime.
-        Default derived from config.TBM_ADAPTIVE_PT_HIGH_VOL / TBM_PROFIT_TAKING.
-    low_vol_factor : float
-        Multiplicative factor applied to pt and sl in LOW-vol regime.
-        Default derived from config.TBM_ADAPTIVE_PT_LOW_VOL / TBM_PROFIT_TAKING.
+    adaptive_lambda : dict[str, float], optional
+        Lambda multipliers per regime: keys "low", "normal", "high".
+        Defaults to config.ADAPTIVE_LAMBDA.
+    adaptive_q : tuple[float, float], optional
+        (q_low, q_high) percentile cuts in [0, 1].
+        Defaults to config.ADAPTIVE_Q.
+    rank_window : int, optional
+        Rolling window (bars) for volatility percentile rank.
+        Defaults to config.ADAPTIVE_RANK_WINDOW.
+    scale : str, optional
+        "both" scales pt and sl; "lower_only" scales only sl.
+        Defaults to config.ADAPTIVE_SCALE.
 
     Returns
     -------
@@ -311,6 +315,23 @@ def apply_adaptive_tbm(
             pt_adj   : effective profit-taking multiplier used
             sl_adj   : effective stop-loss multiplier used
     """
+    if adaptive_lambda is None:
+        adaptive_lambda = config.ADAPTIVE_LAMBDA
+    if adaptive_q is None:
+        adaptive_q = config.ADAPTIVE_Q
+    if rank_window is None:
+        rank_window = config.ADAPTIVE_RANK_WINDOW
+    if scale is None:
+        scale = config.ADAPTIVE_SCALE
+
+    if scale not in ("both", "lower_only"):
+        raise ValueError(f"scale must be 'both' or 'lower_only', got {scale!r}")
+    for key in ("low", "normal", "high"):
+        if key not in adaptive_lambda:
+            raise ValueError(f"adaptive_lambda missing key {key!r}")
+
+    q_low, q_high = adaptive_q
+
     close_idx = close.index
     close_vals = close.values
     last_ts = close_idx[-1]
@@ -323,14 +344,10 @@ def apply_adaptive_tbm(
     # --- Step 1: Rolling percentile rank of volatility (no lookahead) ---
     logger.info(
         "Computing rolling percentile rank (window=%d) for regime detection ...",
-        regime_window,
+        rank_window,
     )
-    rolling_rank = vol_aligned.rolling(regime_window, min_periods=regime_window).rank(pct=True)
+    rolling_rank = vol_aligned.rolling(rank_window, min_periods=rank_window).rank(pct=True)
     rank_vals = rolling_rank.values
-
-    # Threshold fractions
-    high_threshold = high_vol_pct / 100.0
-    low_threshold = low_vol_pct / 100.0
 
     ts_to_pos: dict[pd.Timestamp, int] = {ts: i for i, ts in enumerate(close_idx)}
 
@@ -339,6 +356,7 @@ def apply_adaptive_tbm(
     n_skipped_vol = 0
     n_skipped_missing = 0
     n_skipped_rank = 0
+    n_skipped_empty_path = 0
 
     for event_time in events:
         t1_ts = event_time + horizon_td
@@ -349,6 +367,14 @@ def apply_adaptive_tbm(
         event_pos = ts_to_pos.get(event_time)
         if event_pos is None:
             n_skipped_missing += 1
+            continue
+
+        # --- Vertical barrier position (last bar <= t1_ts) ---
+        t1_pos = close_idx.searchsorted(t1_ts, side="right") - 1
+
+        # --- Empty path check (A.3 #10): gap before horizon end ---
+        if t1_pos <= event_pos:
+            n_skipped_empty_path += 1
             continue
 
         sigma = vol_vals[event_pos]
@@ -362,24 +388,26 @@ def apply_adaptive_tbm(
             continue
 
         # --- Determine regime and adjusted multipliers ---
-        if rank > high_threshold:
+        if rank > q_high:
             regime = "high"
-            pt_adj = pt * high_vol_factor
-            sl_adj = sl * high_vol_factor
-        elif rank < low_threshold:
+            lam = adaptive_lambda["high"]
+        elif rank < q_low:
             regime = "low"
-            pt_adj = pt * low_vol_factor
-            sl_adj = sl * low_vol_factor
+            lam = adaptive_lambda["low"]
         else:
             regime = "normal"
+            lam = adaptive_lambda["normal"]
+
+        if scale == "both":
+            pt_adj = pt * lam
+            sl_adj = sl * lam
+        else:  # "lower_only"
             pt_adj = pt
-            sl_adj = sl
+            sl_adj = sl * lam
 
         c0 = close_vals[event_pos]
         upper = c0 * (1.0 + pt_adj * sigma)
         lower = c0 * (1.0 - sl_adj * sigma)
-
-        t1_pos = close_idx.searchsorted(t1_ts, side="right") - 1
 
         touch_ts, label, barrier_type = _barrier_touch(
             close_vals, close_idx, event_pos, t1_pos, upper, lower
@@ -406,6 +434,7 @@ def apply_adaptive_tbm(
         and vol_vals[ts_to_pos[e]] != 0.0
         and not np.isnan(rank_vals[ts_to_pos[e]])
         and (e + horizon_td) <= last_ts
+        and (close_idx.searchsorted(e + horizon_td, side="right") - 1) > ts_to_pos[e]
     ]
     labels = pd.DataFrame(rows)
     labels.index = pd.DatetimeIndex(valid_events)
@@ -416,23 +445,37 @@ def apply_adaptive_tbm(
 
     # Regime breakdown
     regime_counts = labels["regime"].value_counts()
+    regime_shares = (regime_counts / len(labels) * 100).round(2)
     logger.info(
         "Adaptive TBM: %d events -> %d labeled | "
-        "skipped: horizon=%d, vol=%d, rank=%d, missing=%d",
+        "skipped: horizon=%d, vol=%d, rank=%d, missing=%d, empty_path=%d",
         len(events),
         len(labels),
         n_skipped_horizon,
         n_skipped_vol,
         n_skipped_rank,
         n_skipped_missing,
+        n_skipped_empty_path,
     )
-    logger.info("Regime breakdown: %s", regime_counts.to_dict())
+    logger.info(
+        "Regime shares %%: high=%.2f, normal=%.2f, low=%.2f",
+        regime_shares.get("high", 0.0),
+        regime_shares.get("normal", 0.0),
+        regime_shares.get("low", 0.0),
+    )
     logger.info(
         "Class distribution: crash(1)=%d (%.2f%%), no-crash(0)=%d (%.2f%%)",
         labels["bin"].sum(),
         100.0 * labels["bin"].mean(),
         (labels["bin"] == 0).sum(),
         100.0 * (1.0 - labels["bin"].mean()),
+    )
+    bt = labels["barrier_type"].value_counts(normalize=True) * 100
+    logger.info(
+        "Barrier-type shares %%: sl=%.2f, pt=%.2f, timeout=%.2f",
+        bt.get("sl", 0.0),
+        bt.get("pt", 0.0),
+        bt.get("timeout", 0.0),
     )
     return labels
 
@@ -559,14 +602,12 @@ if __name__ == "__main__":
     print(labels_standard["barrier_type"].value_counts())
 
     # ── Adaptive TBM ──────────────────────────────────────────────────
-    high_factor = config.TBM_ADAPTIVE_PT_HIGH_VOL / config.TBM_PROFIT_TAKING
-    low_factor = config.TBM_ADAPTIVE_PT_LOW_VOL / config.TBM_PROFIT_TAKING
-
     logger.info(
-        "Running adaptive TBM: regime_window=%d, high_factor=%.3f, low_factor=%.3f ...",
-        config.TBM_ADAPTIVE_VOL_LOOKBACK,
-        high_factor,
-        low_factor,
+        "Running adaptive TBM: rank_window=%d, lambda=%s, q=%s, scale=%s ...",
+        config.ADAPTIVE_RANK_WINDOW,
+        config.ADAPTIVE_LAMBDA,
+        config.ADAPTIVE_Q,
+        config.ADAPTIVE_SCALE,
     )
     labels_adaptive = apply_adaptive_tbm(
         close=close,
@@ -575,11 +616,6 @@ if __name__ == "__main__":
         pt=config.TBM_PROFIT_TAKING,
         sl=config.TBM_STOP_LOSS,
         max_horizon=config.TBM_HORIZON_BARS,
-        regime_window=config.TBM_ADAPTIVE_VOL_LOOKBACK,
-        high_vol_pct=config.TBM_ADAPTIVE_VOL_PERCENTILE * 100.0,
-        low_vol_pct=(1.0 - config.TBM_ADAPTIVE_VOL_PERCENTILE) * 100.0,
-        high_vol_factor=high_factor,
-        low_vol_factor=low_factor,
     )
 
     print("\n=== Adaptive TBM Class Distribution ===")

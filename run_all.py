@@ -21,13 +21,14 @@ Usage
     python run_all.py --test --from features
 
 Phase order:
-  pipeline     data_prep + CUSUM + labeling      (src.pipeline_runner)
-  features     feature engineering               (src.features)
-  models_ml    LightGBM / XGBoost / RF           (src.models_ml)
-  models_dl    RNN / LSTM / GRU / Transformer    (src.models_dl)
-  evaluation   leakage + labeling comparison     (src.evaluation)
-  robustness   robustness / sensitivity checks   (src.robustness)
-  final        remaining tables + figures        (generate_remaining.py)
+  pipeline          data_prep + CUSUM + labeling      (src.pipeline_runner)
+  features          feature engineering               (src.features)
+  models_ml         LightGBM / XGBoost / RF           (src.models_ml)
+  models_dl         RNN / LSTM / GRU / Transformer    (src.models_dl)
+  interpretability  SHAP + Integrated Gradients       (src.interpretability)
+  evaluation        leakage + labeling comparison     (src.evaluation)
+  robustness        robustness / sensitivity checks   (src.robustness)
+  final             remaining tables + figures        (make_tables.py)
 
 Output directories (never mix modes):
   data/processed/test/   outputs/test/
@@ -75,6 +76,7 @@ PHASE_ORDER = [
     "features",
     "models_ml",
     "models_dl",
+    "interpretability",
     "evaluation",
     "robustness",
     "final",
@@ -82,13 +84,14 @@ PHASE_ORDER = [
 
 # Map phase name -> importable module (or script path for 'final')
 PHASE_MODULE = {
-    "pipeline":  "src.pipeline_runner",
-    "features":  "src.features",
-    "models_ml": "src.models_ml",
-    "models_dl": "src.models_dl",
-    "evaluation": "src.evaluation",
-    "robustness": "src.robustness",
-    "final":     None,  # run as script, see _run_phase
+    "pipeline":         "src.pipeline_runner",
+    "features":         "src.features",
+    "models_ml":        "src.models_ml",
+    "models_dl":        "src.models_dl",
+    "interpretability": "src.interpretability",
+    "evaluation":       "src.evaluation",
+    "robustness":       "src.robustness",
+    "final":            None,  # run as script, see _run_phase
 }
 
 
@@ -116,7 +119,7 @@ def _run_phase(name: str) -> None:
     env = os.environ.copy()  # inherited by subprocess
 
     if name == "final":
-        script = str(config.PROJECT_ROOT / "generate_remaining.py")
+        script = str(config.PROJECT_ROOT / "make_tables.py")
         cmd = [sys.executable, script]
     else:
         cmd = [sys.executable, "-m", PHASE_MODULE[name]]

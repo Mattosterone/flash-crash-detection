@@ -215,6 +215,10 @@ XGBOOST_PARAMS: dict = {
     "random_state": RANDOM_SEED,
     "n_jobs": N_JOBS,
     "verbosity": 0,
+    # macOS M1: "approx" avoids an OpenMP deadlock that occurs when XGBoost
+    # is trained in the same process as LightGBM (the two libs share OMP but
+    # initialize conflicting thread pools; "approx" uses a different path).
+    "tree_method": "approx",
 }
 
 # ======================================================================

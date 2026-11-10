@@ -73,14 +73,14 @@ class SequenceDataset(Dataset):
     """Convert tabular events into fixed-length lookback sequences.
 
     Each sample is a (sequence, label) pair where sequence has shape
-    (lookback, n_features) — the `lookback` most recent consecutive events
-    ending at the endpoint position (inclusive).
+    (lookback, n_features).  One sequence = the last ``lookback`` CUSUM
+    events (not 1-minute bars), ending at the endpoint position (inclusive).
 
     The ``valid_indices`` parameter is the fold-boundary enforcement
     mechanism: only positions listed there can serve as sequence endpoints,
     and any position without enough prior history (i < lookback - 1) is
-    automatically dropped.  Pass the 0-based positions within the supplied
-    ``X`` array that belong to the current split (train or test portion).
+    automatically dropped.  Use :func:`_build_valid_endpoints` to produce
+    gap-aware valid indices so that no sequence spans a purged/embargo gap.
 
     Parameters
     ----------
@@ -92,7 +92,7 @@ class SequenceDataset(Dataset):
         0-based positions in ``X`` that may be used as sequence endpoints.
         Positions with index < lookback - 1 are silently excluded.
     lookback : int
-        Number of consecutive events per sequence.
+        Number of consecutive CUSUM events per sequence (not bars).
     """
 
     def __init__(
@@ -250,6 +250,72 @@ def _effective_lookback() -> int:
     shorter lookback.
     """
     return config.DL_LOOKBACK
+
+
+def _build_valid_endpoints(
+    orig_positions: np.ndarray,
+    lookback: int,
+    n_context: int = 0,
+) -> np.ndarray:
+    """Return valid endpoint positions in the [context + subset] concatenated array.
+
+    A sequence of length ``lookback`` ending at position ``ep`` (0-based in
+    the concatenated [context + subset] array) is valid if its entire lookback
+    window falls within a single contiguous run of the original dataset.  One
+    sequence = the last ``lookback`` CUSUM events (not bars).
+
+    Gaps in ``orig_positions`` (consecutive elements differing by more than 1)
+    represent events removed by purging or embargo.  A sequence that would
+    cross such a gap is excluded so that training/validation samples never
+    combine features from non-consecutive time intervals.
+
+    The ``n_context`` events prepended before the first element of
+    ``orig_positions`` are always consecutive with ``orig_positions[0]``
+    (they are taken from the full feature matrix immediately before that
+    event), so the first contiguous segment may reach back into them.
+
+    Parameters
+    ----------
+    orig_positions : np.ndarray
+        Sorted integer positions of events in the full dataset array
+        (e.g., ``train_idx[:n_tr_only]``).
+    lookback : int
+        Sequence length in CUSUM events (= ``config.DL_LOOKBACK``).
+    n_context : int
+        Number of context events prepended before ``orig_positions`` in the
+        concatenated array.  These are always consecutive with
+        ``orig_positions[0]``, so sequences may reach into them from the
+        first contiguous segment of ``orig_positions``.
+
+    Returns
+    -------
+    np.ndarray
+        0-based positions in the [context + subset] concatenated array that
+        can serve as sequence endpoints without spanning a time gap.
+    """
+    if len(orig_positions) == 0:
+        return np.array([], dtype=np.int64)
+
+    # Identify segment boundaries: a new segment starts wherever consecutive
+    # original positions are not adjacent (gap > 1 in the full array).
+    diffs = np.diff(orig_positions)                        # shape (n - 1,)
+    is_new_seg = np.concatenate([[True], diffs > 1])       # True = segment start
+    segment_id = np.cumsum(is_new_seg) - 1                 # 0-based segment index
+
+    valid_eps: list[int] = []
+    for seg in range(int(segment_id[-1]) + 1):
+        seg_local = np.where(segment_id == seg)[0]         # 0-based in orig_positions
+        seg_in_concat = seg_local + n_context              # 0-based in concat array
+
+        # First segment can look back into prepended context events.
+        # Later segments cannot cross the preceding gap.
+        earliest_start: int = 0 if seg == 0 else int(seg_in_concat[0])
+
+        for ep in seg_in_concat:
+            if int(ep) - lookback + 1 >= earliest_start:
+                valid_eps.append(int(ep))
+
+    return np.array(valid_eps, dtype=np.int64)
 
 
 def detect_device() -> torch.device:
@@ -551,10 +617,14 @@ def train_evaluate_dl(
       3.  Split training fold: first 80% for training, last 20% for
           validation (early stopping). Temporal order is preserved.
       4.  Build SequenceDataset for train, val, and test portions.
-          valid_indices constrains sequence endpoints to each portion.
-          Test sequences are prefixed with the last (lookback-1) training
-          events so the first test event has full context — no future
-          leakage because those context events precede the test period.
+          One sequence = the last L CUSUM events (not bars).
+          Training and validation valid_indices are computed by
+          _build_valid_endpoints so that no sequence spans the purged/
+          embargo gap present in non-contiguous train_idx arrays.
+          Test/validation context = the (lookback-1) events immediately
+          before the first event of each split in the full feature matrix,
+          scaled with the training-fold scaler.  No labels are used for
+          context events (they are never sequence endpoints).
       5.  Compute pos_weight = n_neg / n_pos from training portion only.
       6.  Training loop: BCE loss with pos_weight, Adam + weight_decay,
           ReduceLROnPlateau (mode=max, val PR-AUC), gradient clipping,
@@ -662,31 +732,62 @@ def train_evaluate_dl(
         )
 
         # ── Build SequenceDatasets ───────────────────────────────────────
-        # Training: endpoints are all positions in X_tr_only with enough history
-        tr_valid = np.arange(n_tr_only)
+        # One sequence = the last `lookback` CUSUM events (not bars).
+        # Sequences must not span a purged/embargo gap in train_idx.
+        # Context for validation and test: (lookback-1) events immediately
+        # before each split's first event in the FULL feature matrix,
+        # scaled with the training-fold scaler.  Context labels are unused
+        # (dummy zeros) because context positions are never endpoints.
+
+        ctx_len = lookback - 1  # desired context length
+
+        # Training: gap-aware valid endpoints within the training portion
+        tr_valid = _build_valid_endpoints(train_idx[:n_tr_only], lookback, 0)
         train_ds = SequenceDataset(X_tr_only, y_tr_only, tr_valid, lookback)
 
-        # Validation: prepend last (lookback-1) training events as context
-        ctx_len = lookback - 1
-        if ctx_len > 0 and n_tr_only >= ctx_len:
-            X_va_ctx = np.concatenate([X_tr_only[-ctx_len:], X_va])
-            y_va_ctx = np.concatenate([y_tr_only[-ctx_len:], y_va])
+        # Validation context: events immediately before first validation
+        # event in the full array — these may differ from X_tr_only[-ctx_len:]
+        # when purged/embargoed events exist between the two portions.
+        val_first_full = int(train_idx[n_tr_only])
+        if ctx_len > 0 and val_first_full > 0:
+            va_ctx_start = max(0, val_first_full - ctx_len)
+            actual_va_ctx = val_first_full - va_ctx_start
+            X_va_ctx_sc = scaler.transform(
+                X_arr[va_ctx_start:val_first_full]
+            ).astype(np.float32)
+            X_va_ctx = np.concatenate([X_va_ctx_sc, X_va])
+            y_va_ctx = np.concatenate([
+                np.zeros(actual_va_ctx, dtype=np.float32), y_va
+            ])
         else:
             X_va_ctx = X_va
             y_va_ctx = y_va
-            ctx_len = 0
-        # Valid endpoints: only the validation positions (not the context)
-        va_valid = np.arange(ctx_len, len(X_va_ctx))
+            actual_va_ctx = 0
+        va_valid = _build_valid_endpoints(
+            train_idx[n_tr_only:], lookback, actual_va_ctx
+        )
         val_ds = SequenceDataset(X_va_ctx, y_va_ctx, va_valid, lookback)
 
-        # Test: prepend last (lookback-1) full-training events as context
-        if ctx_len > 0:
-            X_te_ctx = np.concatenate([X_tr_sc[-ctx_len:], X_te_sc])
-            y_te_ctx = np.concatenate([y_tr[-ctx_len:], y_te])
+        # Test context: (lookback-1) events immediately before the first
+        # test event in the full feature matrix.  Test events are always
+        # contiguous, so gap detection is not needed for test endpoints.
+        test_first_full = int(test_idx[0])
+        if ctx_len > 0 and test_first_full > 0:
+            te_ctx_start = max(0, test_first_full - ctx_len)
+            actual_te_ctx = test_first_full - te_ctx_start
+            X_te_ctx_sc = scaler.transform(
+                X_arr[te_ctx_start:test_first_full]
+            ).astype(np.float32)
+            X_te_ctx = np.concatenate([X_te_ctx_sc, X_te_sc])
+            y_te_ctx = np.concatenate([
+                np.zeros(actual_te_ctx, dtype=np.float32), y_te
+            ])
         else:
             X_te_ctx = X_te_sc
             y_te_ctx = y_te
-        te_valid = np.arange(ctx_len, len(X_te_ctx))
+            actual_te_ctx = 0
+        # Test events are always a contiguous block; all positions are valid
+        te_valid = np.arange(actual_te_ctx, actual_te_ctx + len(test_idx))
         test_ds = SequenceDataset(X_te_ctx, y_te_ctx, te_valid, lookback)
 
         if len(train_ds) == 0 or len(val_ds) == 0 or len(test_ds) == 0:
@@ -778,13 +879,10 @@ def train_evaluate_dl(
             train_time,
         )
 
-        # Collect test predictions with original DatetimeIndex
-        # Note: test_ds may drop a few events if lookback filtering removed them;
-        # use test_ds.endpoints to recover exact positions in test_idx
-        n_ctx = ctx_len
-        # The valid endpoints in test_ds correspond to positions in test_idx:
-        # endpoint i in X_te_ctx maps to test_idx[i - n_ctx]
-        test_event_positions = test_ds.endpoints - n_ctx   # 0-based in test_idx
+        # Collect test predictions with original DatetimeIndex.
+        # test_ds.endpoints are 0-based in X_te_ctx = [ctx | test].
+        # Subtracting actual_te_ctx gives 0-based positions within test_idx.
+        test_event_positions = test_ds.endpoints - actual_te_ctx
         test_timestamps = X.index[test_idx[test_event_positions]]
 
         fold_preds = pd.DataFrame({
@@ -803,6 +901,7 @@ def train_evaluate_dl(
              train_ds, val_ds, test_ds,
              X_tr, X_te, X_tr_sc, X_te_sc,
              X_tr_only, X_va, X_va_ctx, X_te_ctx,
+             y_va_ctx, y_te_ctx,
              proba_val, proba_test)
         gc.collect()
         if str(device) == "mps":

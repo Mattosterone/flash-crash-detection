@@ -39,6 +39,7 @@ import matplotlib.ticker as mticker
 import numpy as np
 import pandas as pd
 import torch
+from sklearn.metrics import average_precision_score as _average_precision_score
 from sklearn.preprocessing import StandardScaler
 
 import config
@@ -682,12 +683,13 @@ def _build_sequences_for_ig(
     X_scaled: np.ndarray,
     n_samples: int,
     lookback: int,
+    valid_endpoints: Optional[np.ndarray] = None,
 ) -> np.ndarray:
     """Sample n_samples fixed-length sequences from a scaled feature array.
 
     Sequences are sampled from valid endpoints (index >= lookback - 1).
     Temporal order is respected; endpoints are sampled uniformly at random
-    from all valid positions in the array.
+    from all valid positions (or the supplied ``valid_endpoints`` subset).
 
     Parameters
     ----------
@@ -697,6 +699,10 @@ def _build_sequences_for_ig(
         Number of sequences to extract.
     lookback : int
         Sequence length in bars.
+    valid_endpoints : np.ndarray, optional
+        Integer positions (into X_scaled) to restrict endpoint sampling to.
+        Positions < lookback-1 are dropped.  If None, samples from all valid
+        positions ``[lookback-1, n_events)``.
 
     Returns
     -------
@@ -704,13 +710,21 @@ def _build_sequences_for_ig(
         Shape (n_samples, lookback, n_features).
     """
     n_events = len(X_scaled)
-    valid_endpoints = np.arange(lookback - 1, n_events)
+    if valid_endpoints is None:
+        candidates = np.arange(lookback - 1, n_events)
+    else:
+        candidates = valid_endpoints[valid_endpoints >= lookback - 1]
+        if len(candidates) == 0:
+            raise RuntimeError(
+                f"_build_sequences_for_ig: no valid endpoints with lookback={lookback}. "
+                f"Minimum index needed is {lookback - 1}; provided endpoints are all smaller."
+            )
 
-    if n_samples >= len(valid_endpoints):
-        sampled = valid_endpoints
+    if n_samples >= len(candidates):
+        sampled = candidates
     else:
         rng = np.random.default_rng(config.RANDOM_SEED + 2)
-        sampled = rng.choice(valid_endpoints, size=n_samples, replace=False)
+        sampled = rng.choice(candidates, size=n_samples, replace=False)
         sampled = np.sort(sampled)
 
     seqs = np.stack(
@@ -722,6 +736,86 @@ def _build_sequences_for_ig(
         len(seqs), lookback, X_scaled.shape[1],
     )
     return seqs
+
+
+# ======================================================================
+# TEST-FOLD INDEX HELPER
+# ======================================================================
+
+def _get_test_fold_indices(
+    model_name: str,
+    X_index: pd.DatetimeIndex,
+) -> np.ndarray:
+    """Return integer positions in X for the best fold's test events.
+
+    Reads ``config.PREDICTIONS_DIR / "main_dl_{model_name}.parquet"`` to
+    identify the fold with the highest PR-AUC, then maps those event
+    timestamps to integer positions in ``X_index``.
+
+    Falls back to all positions (with a warning) if the parquet is absent
+    or malformed — IG still runs on real data, just without the test-fold
+    restriction.
+
+    Parameters
+    ----------
+    model_name : str
+        DL model key, e.g. ``"gru"``.
+    X_index : pd.DatetimeIndex
+        Index of the full feature DataFrame.
+
+    Returns
+    -------
+    np.ndarray
+        Integer positions into X_index (dtype int64).
+    """
+    pred_path = config.PREDICTIONS_DIR / f"main_dl_{model_name}.parquet"
+    if not pred_path.exists():
+        logger.warning(
+            "OOF parquet not found for %s (%s) — using all events for IG",
+            model_name, pred_path,
+        )
+        return np.arange(len(X_index), dtype=np.int64)
+
+    df_oof = pd.read_parquet(pred_path)
+    if "fold" not in df_oof.columns or "y_true" not in df_oof.columns:
+        logger.warning(
+            "OOF parquet for %s is missing 'fold' or 'y_true' — using all events",
+            model_name,
+        )
+        return np.arange(len(X_index), dtype=np.int64)
+
+    # Compute per-fold PR-AUC from y_true / y_prob
+    fold_scores: dict[int, float] = {}
+    for fold_id, grp in df_oof.groupby("fold"):
+        if grp["y_true"].nunique() < 2:
+            fold_scores[int(fold_id)] = 0.0
+        else:
+            fold_scores[int(fold_id)] = float(
+                _average_precision_score(grp["y_true"], grp["y_prob"])
+            )
+
+    best_fold = max(fold_scores, key=fold_scores.__getitem__)
+    logger.info(
+        "Best fold for %s: fold %d (PR-AUC=%.4f)",
+        model_name, best_fold, fold_scores[best_fold],
+    )
+
+    test_times = df_oof[df_oof["fold"] == best_fold].index
+    positions = X_index.get_indexer(test_times)
+    valid = positions[positions >= 0].astype(np.int64)
+
+    if len(valid) == 0:
+        logger.warning(
+            "No test-fold events mapped to X_index for %s — using all events",
+            model_name,
+        )
+        return np.arange(len(X_index), dtype=np.int64)
+
+    logger.info(
+        "Using %d test-fold events (fold %d) for IG analysis of %s",
+        len(valid), best_fold, model_name,
+    )
+    return valid
 
 
 # ======================================================================
@@ -758,6 +852,23 @@ def run_interpretability_analysis(
     t1 : pd.Series
         Label end-times (used only for leakage-check logging here).
     """
+    # Hard fail if required packages are absent (Rule 3: fail loudly)
+    try:
+        import captum  # noqa: F401
+    except ImportError as exc:
+        raise ImportError(
+            "captum is required for Integrated Gradients. "
+            "Install it with: pip install captum"
+        ) from exc
+    try:
+        import shap as _shap  # noqa: F401
+        del _shap
+    except ImportError as exc:
+        raise ImportError(
+            "shap is required for TreeSHAP. "
+            "Install it with: pip install shap"
+        ) from exc
+
     # ── Step 1: determine best ML and DL models ───────────────────────────
     ml_model_names = ["lgbm", "xgboost", "rf"]
     dl_model_names = ["rnn", "lstm", "gru"]
@@ -813,8 +924,17 @@ def run_interpretability_analysis(
     dl_model = _load_best_dl_model(best_dl_name)
 
     lookback = config.DL_LOOKBACK
-    ig_n = min(shap_n, len(X_scaled_arr) - lookback)
-    X_seqs = _build_sequences_for_ig(X_scaled_arr, n_samples=ig_n, lookback=lookback)
+    test_indices = _get_test_fold_indices(best_dl_name, X.index)
+    ig_n = min(shap_n, len(test_indices))
+    if ig_n <= 0:
+        raise RuntimeError(
+            f"No test-fold events available for IG analysis of {best_dl_name}. "
+            "Run the models_dl phase before interpretability."
+        )
+    X_seqs = _build_sequences_for_ig(
+        X_scaled_arr, n_samples=ig_n, lookback=lookback,
+        valid_endpoints=test_indices,
+    )
 
     ig_result = integrated_gradients_analysis(
         model=dl_model,
