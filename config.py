@@ -482,3 +482,37 @@ LABEL_BOOTSTRAP_METRICS: list = [
 YSTAR_C_VALUES: list = [2.0, 2.5, 3.0]
 # Past-5-day rolling window for σ60 (5 × 1440 bars/day)
 YSTAR_LOOKBACK_BARS: int = 7_200
+
+# ======================================================================
+# SENSITIVITY ANALYSIS (Task 4 — R3.4, R5.4, R5.5, R5.9)
+# ======================================================================
+# Group A — CUSUM threshold multiplier m
+SENSITIVITY_CUSUM_M: list = [2.0, 2.5, 3.0, 3.5, 4.0]
+
+# Group B — Volatility-regime percentile cuts (q_low, q_high)
+SENSITIVITY_Q_PAIRS: list = [
+    (0.10, 0.90), (0.20, 0.80), (0.25, 0.75), (0.33, 0.67), (0.40, 0.60)
+]
+
+# Group C — Adaptive λ triplets (λ_low, λ_normal, λ_high)
+# λ_normal is always 1.0; λ_low and λ_high are symmetric around it.
+SENSITIVITY_LAMBDA_TRIPLETS: list = [
+    (0.90, 1.0, 1.10), (0.80, 1.0, 1.20), (0.75, 1.0, 1.25),
+    (0.60, 1.0, 1.40), (0.50, 1.0, 1.50),
+]
+
+# Group D — Rolling percentile-rank window (bars)
+SENSITIVITY_RANK_WINDOWS: list = [100, 480, 1440]
+
+# Group E — Barrier scaling asymmetry modes (R5.3)
+#   "both"        : both PT and SL scaled by λ (primary)
+#   "lower_only"  : only SL scaled by λ, PT fixed
+#   "upper_only"  : only PT scaled by λ, SL fixed
+#   "lower_1.5x"  : SL scaled by λ × 1.5, PT fixed
+SENSITIVITY_ASYM_MODES: list = ["both", "lower_only", "upper_only", "lower_1.5x"]
+
+# Group F — Barrier horizon H (bars)
+SENSITIVITY_HORIZONS: list = [30, 60, 120]
+
+# Bootstrap metrics reported in sensitivity_bootstrap.csv
+SENSITIVITY_BOOTSTRAP_METRICS: list = ["roc_auc", "pr_auc", "mcc", "normalized_ap"]

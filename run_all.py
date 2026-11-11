@@ -29,6 +29,7 @@ Phase order:
   interpretability  SHAP + Integrated Gradients       (src.interpretability)
   evaluation        leakage + labeling comparison     (src.evaluation)
   robustness        robustness / sensitivity checks   (src.robustness)
+  sensitivity       param sensitivity (Task 4)        (src.sensitivity)
   final             remaining tables + figures        (make_tables.py)
 
 Output directories (never mix modes):
@@ -82,6 +83,7 @@ PHASE_ORDER = [
     "interpretability",
     "evaluation",
     "robustness",
+    "sensitivity",
     "final",
 ]
 
@@ -96,6 +98,7 @@ PHASE_MODULE = {
     "interpretability":  "src.interpretability",
     "evaluation":        "src.evaluation",
     "robustness":        "src.robustness",
+    "sensitivity":       "src.sensitivity",
     "final":             None,  # run as script, see _run_phase
 }
 
