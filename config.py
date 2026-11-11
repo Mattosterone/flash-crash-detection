@@ -401,3 +401,84 @@ MODEL_COLORS: dict[str, str] = {
     "transformer": "#F0E442",
     "logreg": "#999999",
 }
+
+# ======================================================================
+# LABEL VARIANTS (Tasks 3.1–3.3)
+# ======================================================================
+# All variants share the same CUSUM events (m, H, PT, SL from this config).
+#
+# "type" values:
+#   "standard"         — apply_standard_tbm with TBM_PROFIT_TAKING / TBM_STOP_LOSS
+#   "adaptive"         — apply_adaptive_tbm with the specified lambda/rank_window/scale
+#   "placebo"          — adaptive with trading-day-permuted regime assignments (L3)
+#   "standard_matched" — standard TBM with k found by bisection to match L1 prevalence
+LABEL_VARIANTS: dict = {
+    "L0": {
+        "name": "standard",
+        "type": "standard",
+        "description": "Standard TBM — fixed 5.0σ barriers",
+    },
+    "L1": {
+        "name": "adaptive_primary",
+        "type": "adaptive",
+        "lambda": {"low": 0.75, "normal": 1.00, "high": 1.25},
+        "rank_window": ADAPTIVE_RANK_WINDOW,   # 1440
+        "scale": "both",
+        "description": "Adaptive primary — λ 0.75/1.00/1.25, window=1440",
+    },
+    "L2": {
+        "name": "adaptive_submitted",
+        "type": "adaptive",
+        "lambda": {"low": 0.4, "normal": 1.0, "high": 0.2},
+        "rank_window": 100,
+        "scale": "both",
+        "description": "Adaptive as-submitted — λ 0.4/1.0/0.2, window=100",
+    },
+    "L3": {
+        "name": "adaptive_placebo",
+        "type": "placebo",
+        "lambda": {"low": 0.75, "normal": 1.00, "high": 1.25},
+        "rank_window": ADAPTIVE_RANK_WINDOW,   # 1440
+        "scale": "both",
+        "placebo_seed": RANDOM_SEED,
+        "description": "Placebo of L1 — regimes permuted by trading day",
+    },
+    "L4": {
+        "name": "adaptive_lower_only",
+        "type": "adaptive",
+        "lambda": {"low": 0.75, "normal": 1.00, "high": 1.25},
+        "rank_window": ADAPTIVE_RANK_WINDOW,   # 1440
+        "scale": "lower_only",
+        "description": "L1 lower-only — λ applied to SL barrier only",
+    },
+    "L5": {
+        "name": "standard_matched",
+        "type": "standard_matched",
+        "match_target": "L1",
+        "description": "Prevalence-matched standard — k by bisection to match L1 rate",
+    },
+}
+
+# Tolerance for L5 bisection (0.25 percentage points)
+LABEL_MATCH_TOLERANCE: float = 0.0025
+
+# Bootstrap pairs for label comparison: (variant_A, variant_B, display_label)
+# obs_diff = metric(A) − metric(B)
+LABEL_BOOTSTRAP_PAIRS: list = [
+    ("L1", "L0", "L1−L0"),
+    ("L1", "L5", "L1−L5"),
+    ("L1", "L3", "L1−L3"),
+]
+
+# Metrics for label bootstrap differences
+LABEL_BOOTSTRAP_METRICS: list = [
+    "mcc",
+    "roc_auc",
+    "normalized_ap",
+    "brier_skill_score",
+]
+
+# External target Y* parameters (Task 3.3)
+YSTAR_C_VALUES: list = [2.0, 2.5, 3.0]
+# Past-5-day rolling window for σ60 (5 × 1440 bars/day)
+YSTAR_LOOKBACK_BARS: int = 7_200

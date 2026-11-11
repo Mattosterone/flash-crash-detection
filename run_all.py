@@ -75,6 +75,7 @@ import config  # noqa: E402  (must be after env-var block)
 PHASE_ORDER = [
     "pipeline",
     "features",
+    "label_comparison",
     "models_ml",
     "models_dl",
     "significance",
@@ -86,15 +87,16 @@ PHASE_ORDER = [
 
 # Map phase name -> importable module (or script path for 'final')
 PHASE_MODULE = {
-    "pipeline":         "src.pipeline_runner",
-    "features":         "src.features",
-    "models_ml":        "src.models_ml",
-    "models_dl":        "src.models_dl",
-    "significance":     "src.significance",
-    "interpretability": "src.interpretability",
-    "evaluation":       "src.evaluation",
-    "robustness":       "src.robustness",
-    "final":            None,  # run as script, see _run_phase
+    "pipeline":          "src.pipeline_runner",
+    "features":          "src.features",
+    "label_comparison":  "src.label_comparison",
+    "models_ml":         "src.models_ml",
+    "models_dl":         "src.models_dl",
+    "significance":      "src.significance",
+    "interpretability":  "src.interpretability",
+    "evaluation":        "src.evaluation",
+    "robustness":        "src.robustness",
+    "final":             None,  # run as script, see _run_phase
 }
 
 
