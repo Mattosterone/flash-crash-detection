@@ -156,30 +156,17 @@ print(table2.to_string(index=False))
 
 print("\nTable 6 (feature rankings from interpretability phase) …")
 
-_shap_imp_path = TABS / "shap_feature_importance.csv"
-_ig_imp_path   = TABS / "ig_feature_importance.csv"
-
-if not _shap_imp_path.exists():
+# interpretability.py already computes and saves table6_feature_rankings.csv.
+# Here we just verify it exists and display it; no recomputation.
+_t6_path = TABS / "table6_feature_rankings.csv"
+if not _t6_path.exists():
     raise FileNotFoundError(
-        f"SHAP feature importance not found: {_shap_imp_path}\n"
+        f"Table 6 not found: {_t6_path}\n"
         "Run the interpretability phase before make_tables."
     )
-if not _ig_imp_path.exists():
-    raise FileNotFoundError(
-        f"IG feature importance not found: {_ig_imp_path}\n"
-        "Run the interpretability phase before make_tables."
-    )
-
-from src.interpretability import compare_feature_rankings
-
-_shap_imp = pd.read_csv(_shap_imp_path)
-_ig_imp   = pd.read_csv(_ig_imp_path)
-table6    = compare_feature_rankings(_shap_imp, _ig_imp, top_k=5)
-table6.to_csv(TABS / "table6_feature_rankings.csv", index=False, encoding="utf-8")
-print("  -> table6_feature_rankings.csv")
+table6 = pd.read_csv(_t6_path)
+print("  -> table6_feature_rankings.csv (already produced by interpretability phase)")
 print(table6.to_string(index=False))
-
-del _shap_imp, _ig_imp
 gc.collect()
 
 # ──────────────────────────────────────────────────────────────────────────────
@@ -347,18 +334,31 @@ expected_tables = {
     "table6_feature_rankings.csv":    "Table 6: Feature rankings (SHAP vs IG)",
     "table7_computational.csv":       "Table 7: Computational feasibility",
     "table8_robustness.csv":          "Table 8: Robustness checks",
+    "label_comparison.csv":           "Label comparison metrics (L0–L5)",
+    "label_bootstrap.csv":            "Label bootstrap CIs (L1−L0/L5/L3)",
+    "significance_tests.csv":         "Significance tests (DeLong + bootstrap)",
+    "sensitivity_metrics.csv":        "Sensitivity analysis metrics",
+    "walk_forward_metrics.csv":       "Walk-forward block metrics",
+    "deployment.csv":                 "Deployment: size / latency / memory",
+    "operating_points.csv":           "Operating points (R3.6, R3.7)",
+    "feature_effects.csv":            "Feature effects (SHAP direction + regime)",
 }
 
 expected_figures = {
-    "figure2_pr_curves.pdf":              "Figure 2: PR curves",
-    "figure3_model_ranking.pdf":          "Figure 3: Model ranking",
-    "figure4_class_distribution.pdf":     "Figure 4: Class distribution",
-    "figure5_metric_difference.pdf":      "Figure 5: Metric differences",
-    "figure6_leakage_inflation.pdf":      "Figure 6: Leakage inflation",
-    "figure7_shap_summary.pdf":           "Figure 7: SHAP summary",
-    "figure8_ig_summary.pdf":             "Figure 8: Integrated Gradients",
-    "figure9_local_explanation.pdf":      "Figure 9: Local explanation",
-    "figure10_sensitivity.pdf":           "Figure 10: Sensitivity analysis",
+    "figure2_pr_curves.png":          "Figure 2: PR curves (all models)",
+    "figure3_model_ranking.png":      "Figure 3: Model ranking bar chart",
+    "figure4_class_distribution.png": "Figure 4: Class distribution",
+    "figure5_metric_difference.png":  "Figure 5: Metric differences",
+    "figure6_leakage_inflation.png":  "Figure 6: Leakage inflation",
+    "figure10_sensitivity.png":       "Figure 10: Sensitivity analysis",
+    "sensitivity_panels.png":         "Sensitivity panels (6-group sweep)",
+    "walk_forward_panels.png":        "Walk-forward block metrics",
+    "shap_summary_lightgbm.png":      "SHAP summary — LightGBM",
+    "shap_summary_xgboost.png":       "SHAP summary — XGBoost",
+    "ig_summary_gru.png":             "IG summary — GRU",
+    "ig_summary_transformer.png":     "IG summary — Transformer",
+    "ig_heatmap_gru.png":             "IG heatmap — GRU",
+    "ig_heatmap_transformer.png":     "IG heatmap — Transformer",
 }
 
 all_ok = True
@@ -403,15 +403,18 @@ print("=" * 70)
 t3 = pd.read_csv(TABS / "table3_main_performance.csv")
 best_row = t3.loc[t3["pr_auc_mean"].idxmax()]
 
-# Top features from SHAP output
-_shap_path = TABS / "shap_feature_importance.csv"
-if not _shap_path.exists():
+# Top features from feature_effects.csv (produced by interpretability phase)
+_fe_path = TABS / "feature_effects.csv"
+if not _fe_path.exists():
     raise FileNotFoundError(
-        f"SHAP feature importance not found: {_shap_path}\n"
+        f"feature_effects.csv not found: {_fe_path}\n"
         "Run the interpretability phase before make_tables."
     )
-_shap_df = pd.read_csv(_shap_path)
-top5_features = _shap_df["feature"].head(5).tolist()
+_fe_df = pd.read_csv(_fe_path)
+# feature_effects.csv has column "rank"; sort by it and take first 5
+if "rank" in _fe_df.columns:
+    _fe_df = _fe_df.sort_values("rank")
+top5_features = _fe_df["feature"].head(5).tolist()
 
 # Robustness stats from table8
 _t8_path = TABS / "table8_robustness.csv"
@@ -422,23 +425,28 @@ if not _t8_path.exists():
     )
 t8 = pd.read_csv(_t8_path)
 
-baseline_row = t8[t8["setting"] == "baseline"]
+baseline_row = t8[t8["setting"].str.lower() == "baseline"]
 if baseline_row.empty:
     raise ValueError("Table 8 has no 'baseline' setting row.")
-baseline_pr = float(baseline_row.iloc[0]["pr_auc_mean"])
+# table8 stores direct metric values (not fold-aggregated); column is "pr_auc" not "pr_auc_mean"
+_t8_pr_col = "pr_auc_mean" if "pr_auc_mean" in t8.columns else "pr_auc"
+_t8_mcc_col = "mcc_mean"   if "mcc_mean"   in t8.columns else "mcc"
 
-# Best non-baseline setting by pr_auc_mean
-non_baseline = t8[t8["setting"] != "baseline"]
+baseline_pr = float(baseline_row.iloc[0][_t8_pr_col])
+
+# Best non-baseline setting
+non_baseline = t8[t8["setting"].str.lower() != "baseline"]
 if non_baseline.empty:
     raise ValueError("Table 8 has only the baseline row — no comparison settings found.")
-best_rob_row = non_baseline.loc[non_baseline["pr_auc_mean"].idxmax()]
+best_rob_row = non_baseline.loc[non_baseline[_t8_pr_col].idxmax()]
 
 # Embargo stability: compare alt embargo settings vs baseline
-embargo_rows = t8[t8["setting"].isin(["alt_embargo_half", "alt_embargo_double"])]
+_embargo_names = [s for s in t8["setting"] if "embargo" in s.lower() and s.lower() != "baseline"]
+embargo_rows = t8[t8["setting"].isin(_embargo_names)]
 if embargo_rows.empty:
     embargo_stability_str = "(embargo variants not in table8)"
 else:
-    max_delta = (embargo_rows["pr_auc_mean"] - baseline_pr).abs().max()
+    max_delta = (embargo_rows[_t8_pr_col] - baseline_pr).abs().max()
     embargo_stability_str = f"PR-AUC change <= {max_delta:.3f}"
 
 print(f"""
@@ -465,7 +473,7 @@ CV setup:
   Threshold     : Optimized per fold on OOF probabilities (no global threshold)
 
 Robustness:
-  Best setting  : {best_rob_row['setting']} -> PR-AUC={best_rob_row['pr_auc_mean']:.3f}, MCC={best_rob_row['mcc_mean']:.3f}
+  Best setting  : {best_rob_row['setting']} -> PR-AUC={best_rob_row[_t8_pr_col]:.3f}, MCC={best_rob_row[_t8_mcc_col]:.3f}
   Embargo stab. : {embargo_stability_str}
   Top-5 features: {', '.join(top5_features)}
 """)
@@ -581,10 +589,11 @@ cells.append(code_cell([
     "t3 = pd.read_csv(config.TABLES_DIR / 'table3_main_performance.csv')\n",
     "t1 = pd.read_csv(config.TABLES_DIR / 'table1_dataset_summary.csv')\n",
     "t8 = pd.read_csv(config.TABLES_DIR / 'table8_robustness.csv')\n",
-    "shap_df = pd.read_csv(config.TABLES_DIR / 'shap_feature_importance.csv')\n",
+    "fe_df = pd.read_csv(config.TABLES_DIR / 'feature_effects.csv')\n",
     "\n",
     "best = t3.loc[t3['pr_auc_mean'].idxmax()]\n",
-    "best_rob = t8.loc[t8['pr_auc_mean'].idxmax()]\n",
+    "pr_col = 'pr_auc_mean' if 'pr_auc_mean' in t8.columns else 'pr_auc'\n",
+    "best_rob = t8.loc[t8[pr_col].idxmax()]\n",
     "\n",
     "print('=' * 60)\n",
     "print('ABSTRACT STATISTICS')\n",
@@ -597,8 +606,9 @@ cells.append(code_cell([
     "print(f'  Recall        : {best[\"recall_mean\"]:.3f} +/- {best[\"recall_std\"]:.3f}')\n",
     "print(f'  MCC           : {best[\"mcc_mean\"]:.3f} +/- {best[\"mcc_std\"]:.3f}')\n",
     "print()\n",
-    "print(f'Robustness best : {best_rob[\"setting\"]} -> PR-AUC={best_rob[\"pr_auc_mean\"]:.3f}')\n",
-    "print(f'Top-5 features  : {shap_df[\"feature\"].head(5).tolist()}')\n",
+    "print(f'Robustness best : {best_rob[\"setting\"]} -> PR-AUC={best_rob[pr_col]:.3f}')\n",
+    "top5 = fe_df.sort_values('rank')['feature'].head(5).tolist() if 'rank' in fe_df.columns else fe_df['feature'].head(5).tolist()\n",
+    "print(f'Top-5 features  : {top5}')\n",
     "print('=' * 60)\n",
 ]))
 
@@ -620,5 +630,125 @@ nb_path = notebooks_dir / "10_final.ipynb"
 with open(nb_path, "w", encoding="utf-8") as f:
     json.dump(nb, f, indent=1)
 print(f"  -> {nb_path}")
+
+# ──────────────────────────────────────────────────────────────────────────────
+# OPERATING POINTS TABLE (display only — file produced by operating_points phase)
+# ──────────────────────────────────────────────────────────────────────────────
+
+_op_path = TABS / "operating_points.csv"
+if _op_path.exists():
+    print("\nOperating Points (alerts/day thresholds):")
+    op_df = pd.read_csv(_op_path)
+    print(op_df.to_string(index=False))
+else:
+    print("\noperating_points.csv not found — run the operating_points phase.")
+
+# ──────────────────────────────────────────────────────────────────────────────
+# RESULTS_INDEX.md
+# ──────────────────────────────────────────────────────────────────────────────
+
+print("\nWriting RESULTS_INDEX.md …")
+
+_all_artifacts: list[tuple[str, str, str]] = []
+
+# Tables produced by each phase (file, description, phase)
+_table_sources: list[tuple[str, str]] = [
+    ("table1_dataset_summary.csv",     "make_tables (final phase)"),
+    ("table2_class_distribution.csv",  "make_tables (final phase)"),
+    ("table3_ml_part.csv",             "models_ml"),
+    ("table3_dl_part.csv",             "models_dl"),
+    ("table3_main_performance.csv",    "evaluation"),
+    ("table4_labeling_comparison.csv", "evaluation"),
+    ("table5_leakage_comparison.csv",  "evaluation"),
+    ("table6_feature_rankings.csv",    "interpretability"),
+    ("table7_computational.csv",       "robustness"),
+    ("table8_robustness.csv",          "robustness"),
+    ("label_comparison.csv",           "label_comparison"),
+    ("label_bootstrap.csv",            "label_comparison"),
+    ("ystar_rates.csv",                "label_comparison"),
+    ("significance_tests.csv",         "significance"),
+    ("sensitivity_metrics.csv",        "sensitivity"),
+    ("sensitivity_configs.csv",        "sensitivity"),
+    ("sensitivity_bootstrap.csv",      "sensitivity"),
+    ("walk_forward_metrics.csv",       "walk_forward"),
+    ("walk_forward_psi.csv",           "walk_forward"),
+    ("deployment.csv",                 "deployment"),
+    ("operating_points.csv",           "operating_points"),
+    ("feature_effects.csv",            "interpretability"),
+    ("spearman_shap_ig.csv",           "interpretability"),
+    ("shap_feature_importance_lgbm.csv",    "interpretability"),
+    ("shap_feature_importance_xgboost.csv", "interpretability"),
+    ("ig_feature_importance_gru.csv",       "interpretability"),
+    ("ig_feature_importance_transformer.csv", "interpretability"),
+]
+
+_fig_sources: list[tuple[str, str]] = [
+    ("figure2_pr_curves.pdf",          "make_tables (final phase)"),
+    ("figure2_pr_curves.png",          "make_tables (final phase)"),
+    ("figure3_model_ranking.pdf",      "make_tables (final phase)"),
+    ("figure3_model_ranking.png",      "make_tables (final phase)"),
+    ("figure4_class_distribution.png", "evaluation"),
+    ("figure5_metric_difference.png",  "evaluation"),
+    ("figure6_leakage_inflation.png",  "evaluation"),
+    ("figure10_sensitivity.pdf",       "robustness"),
+    ("figure10_sensitivity.png",       "robustness"),
+    ("sensitivity_panels.png",         "sensitivity"),
+    ("walk_forward_panels.png",        "walk_forward"),
+    ("shap_summary_lightgbm.png",      "interpretability"),
+    ("shap_summary_xgboost.png",       "interpretability"),
+    ("ig_summary_gru.png",             "interpretability"),
+    ("ig_summary_transformer.png",     "interpretability"),
+    ("ig_heatmap_gru.png",             "interpretability"),
+    ("ig_heatmap_transformer.png",     "interpretability"),
+]
+
+# Build the markdown index
+_now = pd.Timestamp.now(tz="UTC").strftime("%Y-%m-%d %H:%M UTC")
+_index_lines: list[str] = [
+    f"# RESULTS_INDEX.md\n",
+    f"\n",
+    f"Generated by `make_tables.py` (final phase) on {_now}\n",
+    f"Mode: `{config.RUN_MODE}` | Market: `{config.MARKET}`\n",
+    f"All paths are relative to `outputs/{config.RUN_MODE}/{config.MARKET}/`\n",
+    f"\n",
+    f"## Tables\n",
+    f"\n",
+    f"| File | Phase that produces it | Exists |\n",
+    f"|---|---|---|\n",
+]
+
+for fname, phase in _table_sources:
+    path = TABS / fname
+    exists_str = "yes" if path.exists() else "**MISSING**"
+    _index_lines.append(f"| `tables/{fname}` | {phase} | {exists_str} |\n")
+
+_index_lines += [
+    f"\n",
+    f"## Figures\n",
+    f"\n",
+    f"| File | Phase that produces it | Exists |\n",
+    f"|---|---|---|\n",
+]
+
+for fname, phase in _fig_sources:
+    path = FIGS / fname
+    exists_str = "yes" if path.exists() else "**MISSING**"
+    _index_lines.append(f"| `figures/{fname}` | {phase} | {exists_str} |\n")
+
+_index_lines += [
+    f"\n",
+    f"## Prediction Parquets\n",
+    f"\n",
+    f"| File | Description |\n",
+    f"|---|---|\n",
+]
+
+for _pq in sorted(config.PREDICTIONS_DIR.glob("*.parquet")):
+    _index_lines.append(f"| `predictions/{_pq.name}` | OOF predictions |\n")
+
+_index_path = config.OUTPUTS_DIR / "RESULTS_INDEX.md"
+with open(_index_path, "w", encoding="utf-8") as _f:
+    _f.writelines(_index_lines)
+print(f"  -> {_index_path}")
 
 print("\nDone.")

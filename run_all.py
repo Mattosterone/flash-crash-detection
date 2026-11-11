@@ -94,6 +94,7 @@ PHASE_ORDER = [
     "sensitivity",
     "walk_forward",
     "deployment",
+    "operating_points",
     "final",
 ]
 
@@ -111,6 +112,7 @@ PHASE_MODULE = {
     "sensitivity":       "src.sensitivity",
     "walk_forward":      "src.walk_forward",
     "deployment":        "src.deployment",
+    "operating_points":  "src.operating_points",
     "final":             None,  # run as script, see _run_phase
 }
 
