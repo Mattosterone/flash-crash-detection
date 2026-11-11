@@ -23,6 +23,15 @@ if RUN_MODE not in ("test", "full"):
 
 IS_TEST: bool = RUN_MODE == "test"
 
+# ======================================================================
+# MARKET — read from environment, set by run_all.py only
+# ======================================================================
+MARKET: str = os.environ.get("FCD_MARKET", "EURUSD")  # "EURUSD" | "ETHUSD"
+if MARKET not in ("EURUSD", "ETHUSD"):
+    raise ValueError(
+        f"Invalid FCD_MARKET={MARKET!r}. Must be 'EURUSD' or 'ETHUSD'."
+    )
+
 # Fraction of rows to use in test mode (last TEST_DATA_FRACTION of raw CSV,
 # contiguous and time-ordered).
 TEST_DATA_FRACTION: float = 0.20
@@ -56,17 +65,17 @@ DATA_DIR = PROJECT_ROOT / "data"
 RAW_DATA_DIR = DATA_DIR / "raw"
 
 # Mode-specific intermediate data
-PROCESSED_DATA_DIR = DATA_DIR / "processed" / RUN_MODE
+PROCESSED_DATA_DIR = DATA_DIR / "processed" / RUN_MODE / MARKET
 
 # Mode-specific outputs (tables, figures, predictions, logs all live here)
-OUTPUTS_DIR = PROJECT_ROOT / "outputs" / RUN_MODE
+OUTPUTS_DIR = PROJECT_ROOT / "outputs" / RUN_MODE / MARKET
 TABLES_DIR = OUTPUTS_DIR / "tables"
 FIGURES_DIR = OUTPUTS_DIR / "figures"
 PREDICTIONS_DIR = OUTPUTS_DIR / "predictions"
 LOGS_DIR = OUTPUTS_DIR / "logs"
 
 # Read-only reference paths (never write here)
-RAW_DATA_FILE = RAW_DATA_DIR / "EURUSD_1.csv"
+RAW_DATA_FILE = RAW_DATA_DIR / f"{MARKET}_1.csv"
 SUBMITTED_DATA_DIR = DATA_DIR / "processed_submitted_v1"
 
 # Create writable output directories at import time
@@ -516,3 +525,38 @@ SENSITIVITY_HORIZONS: list = [30, 60, 120]
 
 # Bootstrap metrics reported in sensitivity_bootstrap.csv
 SENSITIVITY_BOOTSTRAP_METRICS: list = ["roc_auc", "pr_auc", "mcc", "normalized_ap"]
+
+# ======================================================================
+# LABEL COMPARISON — MARKET-SPECIFIC MODEL/VARIANT SELECTION (Task 5.3)
+# ======================================================================
+# ETHUSD runs only L0, L1, L3, L5 with LightGBM, XGBoost, GRU.
+# EURUSD runs all 6 variants with LightGBM, XGBoost, RF (no DL).
+LABEL_COMPARISON_VARIANTS: list[str] = (
+    ["L0", "L1", "L3", "L5"] if MARKET == "ETHUSD"
+    else list(LABEL_VARIANTS.keys())          # L0–L5
+)
+LABEL_COMPARISON_ML_MODELS: list[str] = (
+    ["lgbm", "xgboost"] if MARKET == "ETHUSD" else ["lgbm", "xgboost", "rf"]
+)
+LABEL_COMPARISON_DL_MODELS: list[str] = (
+    ["gru"] if MARKET == "ETHUSD" else []
+)
+
+# ======================================================================
+# WALK-FORWARD (Task 5.1)
+# ======================================================================
+# Full mode: 8 test blocks of 6 months each (fixed calendar boundaries).
+# Test mode: 3 test blocks computed dynamically from the data range.
+WF_N_BLOCKS_TEST: int = 3           # number of test blocks in test mode
+WF_PSI_N_BINS: int = 10             # bins for population stability index
+WF_RETRAIN_SCHEDULES: list[str] = ["retrain", "train_once"]  # LightGBM only
+
+# Full-mode test block [start, end) boundaries (UTC-aware strings)
+WF_FULL_BLOCK_STARTS: list[str] = [
+    "2021-07-01", "2022-01-01", "2022-07-01", "2023-01-01",
+    "2023-07-01", "2024-01-01", "2024-07-01", "2025-01-01",
+]
+WF_FULL_BLOCK_ENDS: list[str] = [
+    "2022-01-01", "2022-07-01", "2023-01-01", "2023-07-01",
+    "2024-01-01", "2024-07-01", "2025-01-01", "2025-04-01",
+]

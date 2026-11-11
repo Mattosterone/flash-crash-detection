@@ -61,6 +61,14 @@ for _var in ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS",
 # Set FCD_MODE so config.py and all subprocesses see the right mode.
 os.environ["FCD_MODE"] = "test" if _test_mode else "full"
 
+# Parse --market early (same reason as --test: needed before env-var block)
+_market = "EURUSD"
+for _i, _arg in enumerate(sys.argv):
+    if _arg == "--market" and _i + 1 < len(sys.argv):
+        _market = sys.argv[_i + 1]
+        break
+os.environ["FCD_MARKET"] = _market
+
 # ======================================================================
 # Normal imports (after env vars are set)
 # ======================================================================
@@ -84,6 +92,8 @@ PHASE_ORDER = [
     "evaluation",
     "robustness",
     "sensitivity",
+    "walk_forward",
+    "deployment",
     "final",
 ]
 
@@ -99,6 +109,8 @@ PHASE_MODULE = {
     "evaluation":        "src.evaluation",
     "robustness":        "src.robustness",
     "sensitivity":       "src.sensitivity",
+    "walk_forward":      "src.walk_forward",
+    "deployment":        "src.deployment",
     "final":             None,  # run as script, see _run_phase
 }
 
@@ -179,6 +191,12 @@ def main() -> None:
         default=None,
         help="Start from PHASE and run all subsequent phases.",
     )
+    parser.add_argument(
+        "--market",
+        choices=["EURUSD", "ETHUSD"],
+        default="EURUSD",
+        help="Market to process (EURUSD or ETHUSD). ETHUSD only runs pipeline, features, label_comparison.",
+    )
     args = parser.parse_args()
 
     if args.only and args.from_phase:
@@ -186,7 +204,7 @@ def main() -> None:
 
     mode_label = "TEST" if args.test else "FULL"
     print(
-        f"\nrun_all.py  |  mode={mode_label}  |  "
+        f"\nrun_all.py  |  mode={mode_label}  |  market={_market}  |  "
         f"FCD_MODE={os.environ['FCD_MODE']}  |  "
         f"threads={_threads}  |  N_JOBS={config.N_JOBS}",
         flush=True,
@@ -202,6 +220,22 @@ def main() -> None:
         phases = PHASE_ORDER[start:]
     else:
         phases = list(PHASE_ORDER)
+
+    # ETHUSD: only pipeline, features, label_comparison are supported
+    _ethusd_phases = {"pipeline", "features", "label_comparison"}
+    if _market == "ETHUSD":
+        disallowed = [p for p in phases if p not in _ethusd_phases]
+        if disallowed:
+            import warnings
+            warnings.warn(
+                f"ETHUSD mode: skipping phases not supported for a second market: "
+                f"{disallowed}",
+                stacklevel=2,
+            )
+        phases = [p for p in phases if p in _ethusd_phases]
+        if not phases:
+            print("ETHUSD: no supported phases to run.", flush=True)
+            return
 
     t_total = time.time()
     for phase in phases:

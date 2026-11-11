@@ -55,6 +55,7 @@ import config
 from src.cusum import compute_ewm_volatility
 from src.labeling import _barrier_touch, apply_adaptive_tbm, apply_standard_tbm
 from src.metrics import compute_metrics
+from src.models_dl import create_dl_models, train_evaluate_dl, detect_device
 from src.models_ml import create_ml_models, train_evaluate_ml
 from src.purged_cv import PurgedEmbargoKFold
 from src.sample_weights import compute_sample_weights
@@ -63,6 +64,8 @@ from src.utils import load_result, setup_logging, set_reproducibility
 logger = setup_logging(__name__)
 
 # Models trained for each label variant (no DL — fixed params, no tuning)
+# NOTE: _MODEL_NAMES is kept for backward compatibility but run_label_comparison()
+# uses config.LABEL_COMPARISON_ML_MODELS and config.LABEL_COMPARISON_DL_MODELS.
 _MODEL_NAMES: list[str] = ["lgbm", "xgboost", "rf"]
 
 
@@ -523,8 +526,9 @@ def build_label_variants(
     close: pd.Series,
     events: pd.DatetimeIndex,
     volatility: pd.Series,
+    variant_ids: list[str] | None = None,
 ) -> dict[str, pd.DataFrame]:
-    """Build all 6 label variants defined in config.LABEL_VARIANTS.
+    """Build the requested label variants defined in config.LABEL_VARIANTS.
 
     Each variant produces a labeled DataFrame indexed by CUSUM event timestamps
     with columns: t1, trgt, bin, barrier_type, weight (and regime/pt_adj/sl_adj
@@ -538,18 +542,30 @@ def build_label_variants(
         CUSUM event timestamps.
     volatility : pd.Series
         EWM volatility (span=config.TBM_VOLATILITY_SPAN).
+    variant_ids : list[str] or None
+        Subset of LABEL_VARIANTS keys to build.  If None, all variants are built.
 
     Returns
     -------
     dict[str, pd.DataFrame]
-        Keys are variant IDs ("L0"–"L5"); values are labeled DataFrames
+        Keys are variant IDs (e.g. "L0"–"L5"); values are labeled DataFrames
         with a "weight" column appended.
 
     Raises
     ------
+    ValueError
+        If any requested variant ID is not in config.LABEL_VARIANTS.
     ValueError / RuntimeError
         On unrecognised variant type or failed bisection.
     """
+    if variant_ids is None:
+        variant_ids = list(config.LABEL_VARIANTS.keys())
+
+    # Validate requested variants
+    unknown = [v for v in variant_ids if v not in config.LABEL_VARIANTS]
+    if unknown:
+        raise ValueError(f"build_label_variants: unknown variant IDs: {unknown}")
+
     pt = config.TBM_PROFIT_TAKING
     sl = config.TBM_STOP_LOSS
     h  = config.TBM_HORIZON_BARS
@@ -557,7 +573,8 @@ def build_label_variants(
     variants: dict[str, pd.DataFrame] = {}
     l1_labels: Optional[pd.DataFrame] = None   # needed by L5
 
-    for variant_id, vcfg in config.LABEL_VARIANTS.items():
+    for variant_id in variant_ids:
+        vcfg = config.LABEL_VARIANTS[variant_id]
         vtype = vcfg["type"]
         logger.info(
             "--- Building variant %s (%s) ---",
@@ -998,7 +1015,7 @@ def _run_ystar_analysis(
     rate_rows: list[dict] = []
     boot_rows: list[dict] = []
 
-    variant_ids = list(config.LABEL_VARIANTS.keys())
+    variant_ids = list(config.LABEL_COMPARISON_VARIANTS)
 
     for c in config.YSTAR_C_VALUES:
         logger.info("--- Y*(c=%.1f) ---", c)
@@ -1202,7 +1219,10 @@ def run_label_comparison() -> None:
     set_reproducibility(config.RANDOM_SEED)
 
     logger.info("=" * 60)
-    logger.info("Phase: label_comparison | RUN_MODE=%s", config.RUN_MODE)
+    logger.info(
+        "Phase: label_comparison | RUN_MODE=%s | MARKET=%s",
+        config.RUN_MODE, config.MARKET,
+    )
     logger.info("=" * 60)
 
     # --- 1. Load bar-level data needed for barriers and Y* ---
@@ -1247,12 +1267,22 @@ def run_label_comparison() -> None:
     del xy_adaptive
     gc.collect()
 
-    # --- 6. Build all label variants ---
-    logger.info("Building label variants L0–L5 ...")
-    labels_dict = build_label_variants(close, events, volatility)
+    # --- 6. Build requested label variants ---
+    active_variants = config.LABEL_COMPARISON_VARIANTS
+    logger.info("Building label variants %s ...", active_variants)
+    labels_dict = build_label_variants(close, events, volatility, variant_ids=active_variants)
 
-    # --- 7. For each variant: build dataset, train 3 models, compute metrics ---
+    ml_model_names = config.LABEL_COMPARISON_ML_MODELS
+    dl_model_names = config.LABEL_COMPARISON_DL_MODELS
+    all_model_names = ml_model_names + dl_model_names
+
+    logger.info(
+        "Models: ML=%s  DL=%s", ml_model_names, dl_model_names
+    )
+
+    # --- 7. For each variant: build dataset, train models, compute metrics ---
     all_metrics_rows: list[dict] = []
+    device = None  # will be set when first DL model is trained
 
     for variant_id, labels in labels_dict.items():
         vcfg         = config.LABEL_VARIANTS[variant_id]
@@ -1278,7 +1308,7 @@ def run_label_comparison() -> None:
 
         models = create_ml_models(class_ratio)
 
-        for model_name in _MODEL_NAMES:
+        for model_name in ml_model_names:
             logger.info(
                 "  Training variant=%s model=%s (tune=False) ...",
                 variant_id, model_name,
@@ -1319,6 +1349,54 @@ def run_label_comparison() -> None:
             del oof
             gc.collect()
 
+        # --- DL models (if any configured for this market) ---
+        if dl_model_names:
+            if device is None:
+                device = detect_device()
+            dl_model_configs = create_dl_models(input_size=config.N_FEATURES)
+            for model_name in dl_model_names:
+                if model_name not in dl_model_configs:
+                    raise ValueError(
+                        f"DL model '{model_name}' not in create_dl_models output. "
+                        f"Available: {list(dl_model_configs.keys())}"
+                    )
+                logger.info(
+                    "  Training variant=%s DL model=%s (tune=False) ...",
+                    variant_id, model_name,
+                )
+                train_evaluate_dl(
+                    X=X_v,
+                    y=y_v,
+                    t1=t1_v,
+                    weights=w_v,
+                    model_name=model_name,
+                    model_cfg=dl_model_configs[model_name],
+                    cv=cv,
+                    device=device,
+                    experiment=f"label_comparison_{variant_id}",
+                    labeling=labeling_name,
+                )
+                oof_path = (
+                    config.PREDICTIONS_DIR
+                    / f"label_comparison_{variant_id}_{model_name}.parquet"
+                )
+                oof = pd.read_parquet(oof_path)
+                median_thr = float(oof["threshold"].median())
+                m = compute_metrics(
+                    oof["y_true"].values,
+                    oof["y_prob"].values,
+                    threshold=median_thr,
+                )
+                m.update({
+                    "variant_id":   variant_id,
+                    "variant_name": labeling_name,
+                    "model":        model_name,
+                    "n_events":     len(oof),
+                })
+                all_metrics_rows.append(m)
+                del oof
+                gc.collect()
+
         del X_v, y_v, t1_v, w_v
         gc.collect()
 
@@ -1331,13 +1409,13 @@ def run_label_comparison() -> None:
 
     # --- 9. Bootstrap significance tests (label-based) ---
     logger.info("Running label-based bootstrap analysis ...")
-    boot_rows = _run_bootstrap_analysis(_MODEL_NAMES)
+    boot_rows = _run_bootstrap_analysis(all_model_names)
 
     # --- 10. Y* external target analysis ---
     logger.info("Running Y* external target analysis ...")
     l1_events = labels_dict["L1"].index
     ystar_rows, ystar_boot_rows = _run_ystar_analysis(
-        close, low, sigma60, l1_events, _MODEL_NAMES
+        close, low, sigma60, l1_events, all_model_names
     )
     boot_rows.extend(ystar_boot_rows)
 
