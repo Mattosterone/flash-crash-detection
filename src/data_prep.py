@@ -25,6 +25,7 @@ logger = setup_logging(__name__)
 # DATA LOADING
 # ======================================================================
 
+
 @timer
 def load_raw_data(path: Path = config.RAW_DATA_FILE) -> pd.DataFrame:
     """Load raw EURUSD CSV and return a clean DataFrame with DatetimeIndex.
@@ -125,6 +126,7 @@ def load_raw_data(path: Path = config.RAW_DATA_FILE) -> pd.DataFrame:
 # DATA CLEANING
 # ======================================================================
 
+
 @timer
 def clean_data(df: pd.DataFrame) -> tuple[pd.DataFrame, dict[str, Any]]:
     """Remove data quality issues and return cleaned DataFrame with a report.
@@ -201,6 +203,7 @@ def clean_data(df: pd.DataFrame) -> tuple[pd.DataFrame, dict[str, Any]]:
 # ======================================================================
 # EDA STATISTICS
 # ======================================================================
+
 
 def compute_eda_stats(df: pd.DataFrame) -> dict[str, Any]:
     """Compute exploratory data analysis statistics for the cleaned dataset.
